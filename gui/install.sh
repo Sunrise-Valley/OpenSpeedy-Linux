@@ -12,6 +12,7 @@ LIB_DIR="$INSTALL_DIR/lib"
 SHARE_DIR="$INSTALL_DIR/share/openspeedy-linux"
 DESKTOP_DIR="$INSTALL_DIR/share/applications"
 ICON_DIR="$INSTALL_DIR/share/icons/hicolor/scalable/apps"
+ICON_PNG_DIR="$INSTALL_DIR/share/icons/hicolor/256x256/apps"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$(dirname "$SCRIPT_DIR")"
@@ -20,7 +21,7 @@ if [ -z "${VERSION:-}" ]; then
     if [ -f "$SRC_DIR/VERSION" ]; then
         VERSION="$(tr -d '[:space:]' < "$SRC_DIR/VERSION")"
     else
-        VERSION="0.6.0"
+        VERSION="0.6.1"
     fi
 fi
 
@@ -32,7 +33,7 @@ echo "应用 ID: $APP_ID"
 echo ""
 
 # Create directories (works for both sudo and INSTALL_DIR=$HOME/.local)
-if ! mkdir -p "$BIN_DIR" "$LIB_DIR" "$SHARE_DIR" "$DESKTOP_DIR" "$ICON_DIR" 2>/dev/null; then
+if ! mkdir -p "$BIN_DIR" "$LIB_DIR" "$SHARE_DIR" "$DESKTOP_DIR" "$ICON_DIR" "$ICON_PNG_DIR" 2>/dev/null; then
     echo "错误: 无法创建目录 $BIN_DIR / $LIB_DIR / $DESKTOP_DIR"
     echo "用法: sudo ./install.sh"
     echo "或:   INSTALL_DIR=\$HOME/.local ./install.sh  (用户安装)"
@@ -83,6 +84,11 @@ ICON_SRC="$SRC_DIR/gui/icons/${APP_ID}.svg"
 if [ -f "$ICON_SRC" ]; then
     cp "$ICON_SRC" "$ICON_DIR/${APP_ID}.svg"
     echo "✓ 应用图标 → $ICON_DIR/${APP_ID}.svg"
+fi
+ICON_PNG_SRC="$SRC_DIR/gui/icons/${APP_ID}.png"
+if [ -f "$ICON_PNG_SRC" ]; then
+    cp "$ICON_PNG_SRC" "$ICON_PNG_DIR/${APP_ID}.png"
+    echo "✓ 应用图标 → $ICON_PNG_DIR/${APP_ID}.png"
 fi
 
 # Install desktop entry (rewrite Exec to the actual install location)

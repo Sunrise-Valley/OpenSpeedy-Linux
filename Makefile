@@ -1,4 +1,4 @@
-VERSION := $(strip $(shell cat VERSION 2>/dev/null || echo 0.6.0))
+VERSION := $(strip $(shell cat VERSION 2>/dev/null || echo 0.6.1))
 APP_ID := io.github.sunrisevalley.OpenSpeedyLinux
 
 CC ?= gcc
@@ -14,7 +14,7 @@ TEST_DIR = tests
 TESTS = $(BUILD_DIR)/test_sleep $(BUILD_DIR)/test_time \
         $(BUILD_DIR)/test_hooks $(BUILD_DIR)/test_dynamic
 
-.PHONY: all clean test install release
+.PHONY: all clean test install release appimage portable
 
 all: $(BUILD_DIR)/libopenspeedy.so $(BUILD_DIR)/speedctl $(TESTS)
 
@@ -59,10 +59,22 @@ release: all
 	@mkdir -p /tmp/openspeedy-release/$(RELEASE_NAME)
 	@cp $(BUILD_DIR)/libopenspeedy.so $(BUILD_DIR)/speedctl \
 	    gui/openspeedy-gui gui/openspeedy gui/$(APP_ID).desktop \
-	    gui/icons/$(APP_ID).svg VERSION README.md LICENSE \
-	    docs/Hooked-Functions.md /tmp/openspeedy-release/$(RELEASE_NAME)/
+	    gui/icons/$(APP_ID).svg gui/icons/$(APP_ID).png \
+	    VERSION README.md LICENSE \
+	    /tmp/openspeedy-release/$(RELEASE_NAME)/
+	@mkdir -p /tmp/openspeedy-release/$(RELEASE_NAME)/docs/screenshots
+	@cp docs/Hooked-Functions.md docs/Logging.md \
+	    /tmp/openspeedy-release/$(RELEASE_NAME)/docs/
+	@cp docs/screenshots/*.png \
+	    /tmp/openspeedy-release/$(RELEASE_NAME)/docs/screenshots/
 	@chmod +x /tmp/openspeedy-release/$(RELEASE_NAME)/openspeedy-gui
 	@chmod +x /tmp/openspeedy-release/$(RELEASE_NAME)/openspeedy
 	@cd /tmp/openspeedy-release && tar czf $(RELEASE_NAME).tar.gz $(RELEASE_NAME)/
 	@echo "Release: /tmp/openspeedy-release/$(RELEASE_NAME).tar.gz"
 	@ls -lh /tmp/openspeedy-release/$(RELEASE_NAME).tar.gz
+
+# Build portable single-file executable (AppImage)
+appimage: all
+	bash packaging/build-appimage.sh
+
+portable: appimage

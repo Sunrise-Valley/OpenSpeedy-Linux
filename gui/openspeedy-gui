@@ -7,6 +7,8 @@ custom title bar with system stats and bridge badges, a left navigation rail
 and a process list with per-process acceleration toggles.
 """
 import json
+import logging
+import logging.handlers
 import math
 import mmap
 import os
@@ -16,6 +18,7 @@ import shutil
 import struct
 import sys
 import threading
+import warnings
 from string import Template
 
 import gi
@@ -23,7 +26,10 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GLib", "2.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gtk, Gdk, GLib, GdkPixbuf  # noqa: E402
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf, Gio  # noqa: E402
+
+warnings.filterwarnings("ignore", message=".*StatusIcon.*",
+                        category=DeprecationWarning)
 
 # ── Shared memory protocol (must match include/openspeedy.h) ──────
 SHM_NAME = "/openspeedy_shm"
@@ -36,7 +42,7 @@ SLIDER_MIN = -3.0
 SLIDER_MAX = 3.0
 APP_NAME = "OpenSpeedy Linux"
 APP_ID = "io.github.sunrisevalley.OpenSpeedyLinux"
-DEFAULT_APP_VERSION = "0.6.0"
+DEFAULT_APP_VERSION = "0.6.1"
 
 
 def _read_version():
@@ -77,6 +83,116 @@ SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
 LEGACY_SETTINGS_PATH = os.path.join(LEGACY_CONFIG_DIR, "settings.json")
 AUTOSTART_PATH = os.path.expanduser(f"~/.config/autostart/{APP_ID}.desktop")
 LEGACY_AUTOSTART_PATH = os.path.expanduser("~/.config/autostart/openspeedy.desktop")
+
+
+def _xdg_state_home():
+    state_home = os.environ.get("XDG_STATE_HOME")
+    if state_home:
+        return state_home
+    return os.path.join(os.path.expanduser("~"), ".local", "state")
+
+
+LOG_DIR = os.path.join(_xdg_state_home(), "openspeedy-linux")
+LOG_PATH = os.path.join(LOG_DIR, "openspeedy-gui.log")
+LOG_MAX_BYTES = 512 * 1024
+LOG_BACKUP_COUNT = 3
+
+_logger = None
+_logging_ready = False
+
+
+def get_logger():
+    global _logger
+    if _logger is not None:
+        return _logger
+    logger = logging.getLogger("openspeedy")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    try:
+        os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_PATH, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8", delay=True)
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+    except OSError:
+        logger.addHandler(logging.NullHandler())
+    _logger = logger
+    return logger
+
+
+def setup_logging():
+    global _logging_ready
+    logger = get_logger()
+    if _logging_ready:
+        return logger
+    _logging_ready = True
+
+    def excepthook(exc_type, exc_value, exc_tb):
+        try:
+            logger.error("uncaught exception", exc_info=(exc_type, exc_value, exc_tb))
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = excepthook
+    try:
+        def thread_excepthook(args):
+            name = args.thread.name if args.thread is not None else "?"
+            try:
+                logger.error("uncaught thread exception in %s", name,
+                             exc_info=(args.exc_type, args.exc_value,
+                                       args.exc_traceback))
+            except Exception:
+                pass
+        threading.excepthook = thread_excepthook
+    except Exception:
+        pass
+    return logger
+
+
+def log_info(message, *args):
+    try:
+        get_logger().info(message, *args)
+    except Exception:
+        pass
+
+
+def log_warning(message, *args):
+    try:
+        get_logger().warning(message, *args)
+    except Exception:
+        pass
+
+
+def log_error(message, *args):
+    try:
+        get_logger().error(message, *args)
+    except Exception:
+        pass
+
+
+def read_log_tail(max_lines=2000):
+    for path in (LOG_PATH, LOG_PATH + ".1"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+            return "\n".join(lines[-max_lines:])
+        except OSError:
+            continue
+    return "（暂无日志）"
+
+
+def display_path(path):
+    home = os.path.expanduser("~")
+    if path == home:
+        return "~"
+    prefix = home.rstrip("/") + os.sep
+    if path.startswith(prefix):
+        return "~" + os.sep + path[len(prefix):]
+    return path
+
 
 DEFAULT_SETTINGS = {
     "theme": "light",
@@ -150,6 +266,9 @@ def save_settings(settings):
 
 
 def self_path():
+    appimage = os.environ.get("APPIMAGE")
+    if appimage and os.path.exists(appimage):
+        return os.path.realpath(appimage)
     arg0 = sys.argv[0]
     if os.path.isabs(arg0) and os.path.exists(arg0):
         return os.path.realpath(arg0)
@@ -219,6 +338,14 @@ def find_library():
 
 
 def find_speedctl():
+    env = os.environ.get("OPENSPEEDY_SPEEDCTL")
+    if env and os.access(env, os.X_OK):
+        return env
+    appdir = os.environ.get("APPDIR")
+    if appdir:
+        bundled = os.path.join(appdir, "usr", "bin", "speedctl")
+        if os.access(bundled, os.X_OK):
+            return bundled
     here = os.path.dirname(self_path())
     candidates = [
         os.path.join(here, "speedctl"),
@@ -381,6 +508,11 @@ ICON_BODIES = {
           '<line x1="6" y1="6" x2="18" y2="18"/>'),
     "refresh": ('<polyline points="23 4 23 10 17 10"/>'
                 '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>'),
+    "log": ('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>'
+            '<polyline points="14 2 14 8 20 8"/>'
+            '<line x1="16" y1="13" x2="8" y2="13"/>'
+            '<line x1="16" y1="17" x2="8" y2="17"/>'
+            '<line x1="10" y1="9" x2="8" y2="9"/>'),
 }
 
 _ICON_CACHE = {}
@@ -515,6 +647,7 @@ class IconView(Gtk.Image):
                 "moon": "weather-clear-night-symbolic",
                 "check": "object-select-symbolic",
                 "x": "window-close-symbolic",
+                "log": "text-x-generic-symbolic",
             }.get(self._name, "image-missing")
             self.set_from_icon_name(fallback, Gtk.IconSize.BUTTON)
 
@@ -938,7 +1071,7 @@ class SpeedPanel(Gtk.Box):
         marker_box.pack_start(arrow, False, False, 0)
         marker_box.pack_start(label, False, False, 0)
         marker.add(marker_box)
-        marker.connect("clicked", lambda *_: self.app.apply_speed(1.0))
+        marker.connect("clicked", lambda *_: self.app.apply_speed(1.0, source="reset-button"))
         self.pack_start(marker, False, False, 0)
         self._update_visuals(1.0, False)
         self._syncing = True
@@ -952,7 +1085,7 @@ class SpeedPanel(Gtk.Box):
         speed = 10.0 ** value
         speed = min(max(speed, MIN_MULTIPLIER), MAX_MULTIPLIER)
         self.speed = speed
-        self.app.apply_speed(speed, from_slider=True)
+        self.app.apply_speed(speed, from_slider=True, source="slider")
 
     def display_speed(self, speed, enabled, set_scale=True):
         self._syncing = True
@@ -1016,7 +1149,7 @@ class SpeedPanel(Gtk.Box):
         if not math.isfinite(value) or value < MIN_MULTIPLIER or value > MAX_MULTIPLIER:
             self.app.toast(f"倍率范围 {MIN_MULTIPLIER:g}× ~ {MAX_MULTIPLIER:g}×")
             return
-        self.app.apply_speed(value)
+        self.app.apply_speed(value, source="entry")
 
     def _cancel_edit(self):
         if not self._editing:
@@ -1295,15 +1428,22 @@ class ProcessPage(Gtk.Box):
             mult = self.app.speed_panel.speed
             if abs(mult - 1.0) < 1e-9:
                 self.app.toast("请先将速度倍率调至非 1× 再开启加速")
+                log_info("process toggle ignored: multiplier is 1x (pid=%s name=%s)",
+                         proc.get("pid"), proc.get("name"))
                 return False
-            ok = self.app.apply_speed(mult)
+            ok = self.app.apply_speed(mult, source="process-toggle")
             if ok:
+                log_info("process acceleration enabled: name=%s pid=%s mult=%.3f",
+                         proc.get("name"), proc.get("pid"), mult)
                 self.app.toast(f"已启用加速 · {mult:.3f}×")
             return bool(ok)
         ok = disable_speed()
         if not ok:
+            log_error("failed to pause speed: shared memory write error")
             self.app.toast("无法写入共享内存")
             return False
+        log_info("process acceleration paused: name=%s pid=%s multiplier_kept=%.3f",
+                 proc.get("name"), proc.get("pid"), self.app.speed_panel.speed)
         self.app.speed_enabled = False
         self.app.speed_panel.display_speed(
             self.app.speed_panel.speed, False, set_scale=False)
@@ -1345,6 +1485,43 @@ class SettingsPage(Gtk.Box):
             body, "显示系统进程", "在进程列表中显示 root 拥有的系统进程",
             app.settings["show_system"], self._on_show_system)
         self.pack_start(card, False, False, 0)
+
+        log_card, log_body = app.make_card("log", "诊断日志")
+        log_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        log_row.set_margin_start(14)
+        log_row.set_margin_end(14)
+        log_row.set_margin_top(8)
+        log_row.set_margin_bottom(10)
+        log_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        log_left.set_hexpand(True)
+        log_left.set_valign(Gtk.Align.CENTER)
+        log_title = Gtk.Label(label="运行日志")
+        log_title.set_xalign(0)
+        log_title.get_style_context().add_class("setting-title")
+        log_left.pack_start(log_title, False, False, 0)
+        log_path = Gtk.Label(label=display_path(LOG_PATH))
+        log_path.set_xalign(0)
+        log_path.set_ellipsize(3)
+        log_path.set_tooltip_text(LOG_PATH)
+        log_path.get_style_context().add_class("setting-sub")
+        log_left.pack_start(log_path, False, False, 0)
+        log_row.pack_start(log_left, True, True, 0)
+        log_buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        view_btn = Gtk.Button(label="查看日志")
+        view_btn.set_relief(Gtk.ReliefStyle.NONE)
+        view_btn.set_can_focus(False)
+        view_btn.get_style_context().add_class("outline-btn")
+        view_btn.connect("clicked", lambda *_: app.show_log_viewer())
+        log_buttons.pack_start(view_btn, False, False, 0)
+        dir_btn = Gtk.Button(label="打开目录")
+        dir_btn.set_relief(Gtk.ReliefStyle.NONE)
+        dir_btn.set_can_focus(False)
+        dir_btn.get_style_context().add_class("outline-btn")
+        dir_btn.connect("clicked", lambda *_: app.open_log_dir())
+        log_buttons.pack_start(dir_btn, False, False, 0)
+        log_row.pack_end(log_buttons, False, False, 0)
+        log_body.pack_start(log_row, False, False, 0)
+        self.pack_start(log_card, False, False, 0)
 
         note_card, note_body = app.make_card("info", "Linux 版说明")
         note = Gtk.Label()
@@ -1405,15 +1582,10 @@ class SettingsPage(Gtk.Box):
         return self.app.set_silent_autostart(active)
 
     def _on_hide_to_tray(self, active):
-        self.app.settings["hide_to_tray"] = bool(active)
-        save_settings(self.app.settings)
-        return True
+        return self.app.set_hide_to_tray(active)
 
     def _on_show_system(self, active):
-        self.app.settings["show_system"] = bool(active)
-        save_settings(self.app.settings)
-        GLib.timeout_add(30, self.app.refresh_processes)
-        return True
+        return self.app.set_show_system(active)
 
 
 class AboutPage(Gtk.Box):
@@ -1491,29 +1663,41 @@ class AboutPage(Gtk.Box):
         body.pack_start(pad, False, False, 0)
         outer.pack_start(card, False, False, 0)
 
-        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         buttons.set_halign(Gtk.Align.CENTER)
         buttons.set_margin_top(16)
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row1.set_halign(Gtk.Align.CENTER)
         copy_btn = Gtk.Button(label="复制软件信息")
         copy_btn.set_relief(Gtk.ReliefStyle.NONE)
         copy_btn.set_can_focus(False)
         copy_btn.get_style_context().add_class("primary-btn")
         copy_btn.connect("clicked", self._copy_info)
-        buttons.pack_start(copy_btn, False, False, 0)
+        row1.pack_start(copy_btn, False, False, 0)
+        log_btn = Gtk.Button(label="查看日志")
+        log_btn.set_relief(Gtk.ReliefStyle.NONE)
+        log_btn.set_can_focus(False)
+        log_btn.get_style_context().add_class("outline-btn")
+        log_btn.connect("clicked", lambda *_: app.show_log_viewer())
+        row1.pack_start(log_btn, False, False, 0)
+        buttons.pack_start(row1, False, False, 0)
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row2.set_halign(Gtk.Align.CENTER)
         gh_btn = Gtk.Button(label="Linux 项目主页")
         gh_btn.set_relief(Gtk.ReliefStyle.NONE)
         gh_btn.set_can_focus(False)
         gh_btn.get_style_context().add_class("outline-btn")
         gh_btn.connect("clicked", lambda *_: app.open_uri(
             "https://github.com/Sunrise-Valley/OpenSpeedy-Linux"))
-        buttons.pack_start(gh_btn, False, False, 0)
+        row2.pack_start(gh_btn, False, False, 0)
         orig_btn = Gtk.Button(label="原版 OpenSpeedy")
         orig_btn.set_relief(Gtk.ReliefStyle.NONE)
         orig_btn.set_can_focus(False)
         orig_btn.get_style_context().add_class("outline-btn")
         orig_btn.connect("clicked", lambda *_: app.open_uri(
             "https://github.com/game1024/OpenSpeedy"))
-        buttons.pack_start(orig_btn, False, False, 0)
+        row2.pack_start(orig_btn, False, False, 0)
+        buttons.pack_start(row2, False, False, 0)
         outer.pack_start(buttons, False, False, 0)
 
     def _copy_info(self, *_args):
@@ -1522,6 +1706,7 @@ class AboutPage(Gtk.Box):
             f"App ID: {APP_ID}\n"
             f"Platform: Linux {platform.machine()} {platform.release()}\n"
             f"OS: {self.app.os_display}\n"
+            f"Log: {LOG_PATH}\n"
         )
         self.app.copy_text(info)
         self.app.toast("已复制软件信息")
@@ -1746,6 +1931,11 @@ switch.toggle slider {
 .setting-sub { font-size: 11px; color: $muted; }
 .sep { min-height: 1px; background-color: $divider_soft; }
 .note-text { font-size: 12px; color: $muted; }
+.log-view { background-color: $search_bg; color: $text; }
+.log-view text {
+    font-family: "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+    font-size: 11px; background-color: $search_bg; color: $text;
+}
 .code-label {
     font-family: "DejaVu Sans Mono", monospace; font-size: 11px;
     background-color: $hover; color: $text; padding: 8px 10px; border-radius: 4px;
@@ -1797,6 +1987,20 @@ class OpenSpeedyApp:
         self._quitting = False
         self._themed_icons = []
         self._toast_timer = None
+        self._speed_log_timer = None
+        self._pending_speed_log = None
+
+        setup_logging()
+        log_info("=" * 64)
+        log_info("%s %s starting (pid=%s, hidden=%s)", APP_NAME, APP_VERSION,
+                 os.getpid(), hidden)
+        log_info("app_id=%s os=%s python=%s gtk=%d.%d.%d", APP_ID,
+                 self.os_display, platform.python_version(),
+                 Gtk.get_major_version(), Gtk.get_minor_version(),
+                 Gtk.get_micro_version())
+        log_info("config_dir=%s log_file=%s", CONFIG_DIR, LOG_PATH)
+        log_info("library=%s speedctl=%s", find_library() or "not found",
+                 find_speedctl() or "not found")
 
         self.css_provider = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_screen(
@@ -1920,6 +2124,7 @@ class OpenSpeedyApp:
         self.palette = DARK if self.dark else LIGHT
         self.settings["theme"] = "dark" if self.dark else "light"
         save_settings(self.settings)
+        log_info("theme changed to %s", self.settings["theme"])
         self.css_provider.load_from_data(build_css(self.palette).encode("utf-8"))
         try:
             Gtk.Settings.get_default().set_property(
@@ -1980,16 +2185,113 @@ class OpenSpeedyApp:
     def open_uri(self, uri):
         try:
             Gtk.show_uri_on_window(self.window, uri, Gdk.CURRENT_TIME)
-        except Exception:
-            pass
+            log_info("opened uri: %s", uri)
+        except Exception as e:
+            log_warning("failed to open uri %s: %s", uri, e)
 
     def copy_text(self, text):
         try:
             clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
             clipboard.set_text(text, -1)
             clipboard.store()
-        except Exception:
+        except Exception as e:
+            log_warning("failed to copy to clipboard: %s", e)
+
+    def open_log_dir(self):
+        try:
+            os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+        except OSError:
             pass
+        try:
+            Gio.AppInfo.launch_default_for_uri(
+                GLib.filename_to_uri(LOG_DIR, None), None)
+            log_info("opened log directory: %s", LOG_DIR)
+        except Exception as e:
+            log_warning("failed to open log directory %s: %s", LOG_DIR, e)
+            self.toast("无法打开日志目录")
+
+    def show_log_viewer(self):
+        log_info("opened log viewer")
+        dlg = Gtk.Dialog(title=f"日志 - {APP_NAME}",
+                         transient_for=self.window, modal=True)
+        dlg.set_default_size(860, 560)
+        dlg.add_button("关闭", Gtk.ResponseType.CLOSE)
+        content = dlg.get_content_area()
+        content.set_spacing(8)
+        content.set_border_width(12)
+
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        path_label = Gtk.Label(label=display_path(LOG_PATH))
+        path_label.set_xalign(0)
+        path_label.set_hexpand(True)
+        path_label.set_ellipsize(3)
+        path_label.set_tooltip_text(LOG_PATH)
+        path_label.get_style_context().add_class("log-path")
+        toolbar.pack_start(path_label, True, True, 0)
+        refresh_btn = Gtk.Button(label="刷新")
+        refresh_btn.set_relief(Gtk.ReliefStyle.NONE)
+        refresh_btn.set_can_focus(False)
+        refresh_btn.get_style_context().add_class("outline-btn")
+        toolbar.pack_start(refresh_btn, False, False, 0)
+        copy_btn = Gtk.Button(label="复制全部")
+        copy_btn.set_relief(Gtk.ReliefStyle.NONE)
+        copy_btn.set_can_focus(False)
+        copy_btn.get_style_context().add_class("outline-btn")
+        toolbar.pack_start(copy_btn, False, False, 0)
+        open_btn = Gtk.Button(label="打开目录")
+        open_btn.set_relief(Gtk.ReliefStyle.NONE)
+        open_btn.set_can_focus(False)
+        open_btn.get_style_context().add_class("outline-btn")
+        toolbar.pack_start(open_btn, False, False, 0)
+        content.pack_start(toolbar, False, False, 0)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        textview = Gtk.TextView()
+        textview.set_editable(False)
+        textview.set_cursor_visible(False)
+        textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        textview.set_left_margin(10)
+        textview.set_right_margin(10)
+        textview.set_top_margin(8)
+        textview.set_bottom_margin(8)
+        textview.get_style_context().add_class("log-view")
+        scrolled.add(textview)
+        content.pack_start(scrolled, True, True, 0)
+
+        def refresh(*_args):
+            text = read_log_tail(2000)
+            buf = textview.get_buffer()
+            buf.set_text(text)
+            def scroll_to_end():
+                if not textview.get_realized():
+                    return True
+                current = textview.get_buffer()
+                textview.scroll_to_iter(current.get_end_iter(), 0.0,
+                                        False, 0.0, 0.0)
+                return False
+            GLib.idle_add(scroll_to_end)
+
+        def copy_all(*_args):
+            buf = textview.get_buffer()
+            start, end = buf.get_bounds()
+            self.copy_text(buf.get_text(start, end, True))
+            path_label.set_text("已复制日志到剪贴板")
+
+            def restore():
+                path_label.set_text(display_path(LOG_PATH))
+                return False
+            GLib.timeout_add(1500, restore)
+
+        refresh_btn.connect("clicked", refresh)
+        copy_btn.connect("clicked", copy_all)
+        open_btn.connect("clicked", lambda *_: self.open_log_dir())
+        content.show_all()
+        refresh()
+        dlg.run()
+        dlg.destroy()
 
     def navigate(self, key):
         self.stack.set_visible_child_name(key)
@@ -2009,8 +2311,9 @@ class OpenSpeedyApp:
             self.tray.connect("activate", self._on_tray_activate)
             self.tray.connect("popup-menu", self._on_tray_popup)
             self.tray.set_visible(True)
-        except Exception:
+        except Exception as e:
             self.tray = None
+            log_warning("system tray unavailable: %s", e)
 
     def _on_tray_activate(self, _tray):
         if self.window.get_visible():
@@ -2029,6 +2332,13 @@ class OpenSpeedyApp:
         hide_item.connect("activate", lambda *_: self.window.hide())
         menu.append(hide_item)
         menu.append(Gtk.SeparatorMenuItem())
+        log_item = Gtk.MenuItem(label="查看日志")
+        log_item.connect("activate", lambda *_: self.show_log_viewer())
+        menu.append(log_item)
+        log_dir_item = Gtk.MenuItem(label="打开日志目录")
+        log_dir_item.connect("activate", lambda *_: self.open_log_dir())
+        menu.append(log_dir_item)
+        menu.append(Gtk.SeparatorMenuItem())
         quit_item = Gtk.MenuItem(label="退出")
         quit_item.connect("activate", lambda *_: self.quit())
         menu.append(quit_item)
@@ -2036,6 +2346,8 @@ class OpenSpeedyApp:
         menu.popup_at_pointer(None)
 
     def quit(self):
+        if not self._quitting:
+            log_info("application exiting")
         self._quitting = True
         Gtk.main_quit()
 
@@ -2045,8 +2357,10 @@ class OpenSpeedyApp:
         tray_available = (self.tray is not None and
                           self.tray.is_embedded())
         if self.settings.get("hide_to_tray", True) and tray_available:
+            log_info("window hidden to tray")
             self.window.hide()
             return True
+        log_info("application exiting (window closed)")
         self._quitting = True
         Gtk.main_quit()
         return True
@@ -2062,6 +2376,8 @@ class OpenSpeedyApp:
             mult, enabled = 1.0, False
         self.speed_enabled = enabled
         self.speed_panel.display_speed(mult, enabled, set_scale=True)
+        log_info("initial speed state: %.3fx (%s)", mult,
+                 "active" if enabled else "inactive")
 
     def _state_signature(self, state):
         if state is None:
@@ -2078,12 +2394,15 @@ class OpenSpeedyApp:
         mult, enabled = self._state_signature(state)
         cur_mult = round(self.speed_panel.speed, 6)
         if mult != cur_mult or enabled != self.speed_enabled:
+            log_info("external speed state changed: %.3fx (%s, cmd_seq=%s)",
+                     mult, "active" if enabled else "inactive",
+                     state.cmd_seq if state is not None else "-")
             self.speed_enabled = enabled
             self.speed_panel.display_speed(mult, enabled, set_scale=True)
             self.process_page.update_active_flags()
         return True
 
-    def apply_speed(self, speed, from_slider=False):
+    def apply_speed(self, speed, from_slider=False, source=None):
         try:
             speed = float(speed)
         except (TypeError, ValueError):
@@ -2093,13 +2412,40 @@ class OpenSpeedyApp:
         speed = min(max(speed, MIN_MULTIPLIER), MAX_MULTIPLIER)
         ok = set_speed(speed)
         if not ok:
+            log_error("failed to write speed state: %.3fx", speed)
             self.toast("无法写入共享内存")
             return False
         self.speed_enabled = abs(speed - 1.0) > 1e-12
         self.speed_panel.display_speed(speed, self.speed_enabled,
                                        set_scale=not from_slider)
         self.process_page.update_active_flags()
+        origin = source or ("slider" if from_slider else "api")
+        self._log_speed_change(speed, self.speed_enabled, origin)
         return True
+
+    def _log_speed_change(self, speed, enabled, source):
+        state = "active" if enabled else "inactive"
+        if source == "slider":
+            self._pending_speed_log = (speed, enabled, source)
+            if self._speed_log_timer is None:
+                self._speed_log_timer = GLib.timeout_add(
+                    300, self._flush_speed_log)
+            return
+        if self._speed_log_timer is not None:
+            GLib.source_remove(self._speed_log_timer)
+            self._speed_log_timer = None
+        self._pending_speed_log = None
+        log_info("speed changed: %.3fx (%s) source=%s", speed, state, source)
+
+    def _flush_speed_log(self):
+        self._speed_log_timer = None
+        pending = self._pending_speed_log
+        self._pending_speed_log = None
+        if pending is not None:
+            speed, enabled, source = pending
+            log_info("speed changed: %.3fx (%s) source=%s", speed,
+                     "active" if enabled else "inactive", source)
+        return False
 
     # ── Settings callbacks ────────────────────────────────────
     def set_autostart(self, active):
@@ -2108,9 +2454,11 @@ class OpenSpeedyApp:
         ok, err = write_autostart(self.settings)
         if not ok:
             self.settings["autostart"] = old
+            log_error("failed to update autostart: %s", err)
             self.toast(f"无法更新自启动配置: {err}")
             return False
         save_settings(self.settings)
+        log_info("autostart %s", "enabled" if active else "disabled")
         self.toast("已启用开机自启动" if active else "已禁用开机自启动")
         return True
 
@@ -2121,9 +2469,24 @@ class OpenSpeedyApp:
             ok, err = write_autostart(self.settings)
             if not ok:
                 self.settings["silent_autostart"] = old
+                log_error("failed to update silent autostart: %s", err)
                 self.toast(f"无法更新自启动配置: {err}")
                 return False
         save_settings(self.settings)
+        log_info("silent autostart %s", "enabled" if active else "disabled")
+        return True
+
+    def set_hide_to_tray(self, active):
+        self.settings["hide_to_tray"] = bool(active)
+        save_settings(self.settings)
+        log_info("hide to tray %s", "enabled" if active else "disabled")
+        return True
+
+    def set_show_system(self, active):
+        self.settings["show_system"] = bool(active)
+        save_settings(self.settings)
+        log_info("show system processes %s", "enabled" if active else "disabled")
+        GLib.timeout_add(30, self.refresh_processes)
         return True
 
     # ── Stats / processes background refresh ──────────────────
@@ -2156,6 +2519,10 @@ class OpenSpeedyApp:
             try:
                 data = self.scanner.scan(show_system)
             except Exception:
+                try:
+                    get_logger().exception("process scan failed")
+                except Exception:
+                    pass
                 data = []
             GLib.idle_add(self._on_scan_done, data)
 
@@ -2190,6 +2557,8 @@ class OpenSpeedyApp:
 
     def show_launch_dialog(self, proc):
         cmd = self.build_launch_command(proc)
+        log_info("process not preloaded: name=%s pid=%s command_available=%s",
+                 proc.get("name"), proc.get("pid"), bool(cmd))
         dlg = Gtk.Dialog(title="提示", transient_for=self.window, modal=True)
         dlg.set_default_size(520, -1)
         dlg.add_button("关闭", Gtk.ResponseType.CLOSE)
@@ -2233,6 +2602,7 @@ class OpenSpeedyApp:
         response = dlg.run()
         if response == Gtk.ResponseType.APPLY and cmd:
             self.copy_text(cmd)
+            log_info("copied launch command for pid=%s", proc.get("pid"))
             self.toast("已复制启动命令")
         dlg.destroy()
 
@@ -2272,6 +2642,7 @@ class OpenSpeedyApp:
 
 
 def main():
+    setup_logging()
     hidden = any(arg in ("--hidden", "--tray", "--minimized")
                  for arg in sys.argv[1:])
     app = OpenSpeedyApp(hidden=hidden)

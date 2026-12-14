@@ -20,6 +20,16 @@ OpenSpeedy 的 Linux 移植版 —— 开源免费的游戏变速工具。
 | 共享内存 | `/dev/shm/openspeedy_shm` |
 | 仓库地址 | https://github.com/Sunrise-Valley/OpenSpeedy-Linux |
 
+## 界面截图
+
+| 变速与进程列表 | 进程加速开关 |
+|---|---|
+| ![变速与进程列表](docs/screenshots/speed.png) | ![进程加速开关](docs/screenshots/process.png) |
+| 设置与诊断日志 | 关于 |
+| ![设置与诊断日志](docs/screenshots/settings.png) | ![关于](docs/screenshots/about.png) |
+| 深色主题 | 日志查看器 |
+| ![深色主题](docs/screenshots/dark.png) | ![日志查看器](docs/screenshots/logs.png) |
+
 ## 原理
 
 ```
@@ -50,8 +60,11 @@ sudo make install
 # 或安装到用户目录（无需 root）
 INSTALL_DIR=$HOME/.local make install
 
-# 打包发布文件（生成 /tmp/openspeedy-release/openspeedy-linux-v0.6.0.tar.gz）
+# 打包发布文件（生成 /tmp/openspeedy-release/openspeedy-linux-v0.6.1.tar.gz）
 make release
+
+# 构建便携版单文件可执行程序（AppImage）
+make appimage   # 或 make portable
 ```
 
 `make install` 会安装：
@@ -62,6 +75,42 @@ make release
 
 依赖: `gcc`, `make`, glibc（`librt`, `libdl`, `libpthread`, `libm`）
 GUI 额外依赖: `python3`, `python3-gi`, GTK 3，建议安装 `librsvg2-common`（图标渲染）
+
+## 便携版（AppImage）
+
+发布页提供单文件可执行程序 `OpenSpeedy-Linux-0.6.1-x86_64.AppImage`，无需安装：
+
+```bash
+chmod +x OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+./OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+```
+
+也可以从源码构建：
+
+```bash
+make appimage        # 输出 build/OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+```
+
+- 内置 `libopenspeedy.so`、`speedctl`、`openspeedy` 启动器、GUI 脚本、图标、桌面入口和版本信息
+- 运行依赖宿主系统提供 `python3` + `python3-gi` + GTK 3 + GdkPixbuf（建议安装 `librsvg2-common`）
+- 如果系统没有 FUSE / `libfuse2`，可用提取模式运行：
+  ```bash
+  APPIMAGE_EXTRACT_AND_RUN=1 ./OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+  # 或
+  ./OpenSpeedy-Linux-0.6.1-x86_64.AppImage --appimage-extract-and-run
+  ```
+
+## 日志
+
+图形界面会把启动环境、倍率切换、进程开关、设置变更、外部状态变化和异常记录到：
+
+```
+~/.local/state/openspeedy-linux/openspeedy-gui.log
+```
+
+日志自动轮转（单文件 512 KB，保留 3 个历史文件），可在界面中通过
+**设置 → 诊断日志 → 查看日志 / 打开目录**、**关于 → 查看日志** 或托盘菜单查看，
+也可以在「关于」中复制包含日志路径的软件信息。详细设计见 [docs/Logging.md](docs/Logging.md)。
 
 ## 使用
 
@@ -82,6 +131,7 @@ openspeedy-gui
 - 🎚️ 速度倍率卡片：对数滑块（0.001x ~ 1000x）、点击数值直接输入、`原速` 复位
 - 📋 进程列表：PID、进程名称与命令行、架构徽章、内存占用、加速开关与实时搜索
 - ⚙️ 设置页：开机自启、静默启动、关闭隐藏到托盘、显示系统进程
+- 📝 诊断日志：自动轮转日志文件 + 内置日志查看器（详见 [docs/Logging.md](docs/Logging.md)）
 - 📌 系统托盘 + 开机自启
 
 ### 命令行
