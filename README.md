@@ -8,20 +8,35 @@ OpenSpeedy 的 Linux 移植版 —— 开源免费的游戏变速工具。
 - Windows 版通过 MinHook 注入 DLL Hook 8 个 Win32 时间函数
 - Linux 版通过 LD_PRELOAD 拦截 POSIX 时间函数
 
+## 项目标识
+
+| 项目 | 值 |
+|---|---|
+| 应用名称 | OpenSpeedy Linux |
+| 应用 ID（app_id / StartupWMClass） | `io.github.sunrisevalley.OpenSpeedyLinux` |
+| 桌面入口 | `io.github.sunrisevalley.OpenSpeedyLinux.desktop` |
+| 配置目录 | `~/.config/openspeedy-linux/` |
+| 预加载库 | `libopenspeedy.so` |
+| 共享内存 | `/dev/shm/openspeedy_shm` |
+| 仓库地址 | https://github.com/Sunrise-Valley/openSpeedyWithLinux |
+
 ## 原理
 
 ```
 ┌─────────────┐     ┌──────────────────┐     ┌──────────────┐
 │  speedctl   │────▶│  共享内存 (SHM)   │◀────│  目标进程     │
-│  (控制器)    │     │  multiplier/enable│     │  LD_PRELOAD  │
-└─────────────┘     └──────────────────┘     │ libopenspeedy│
-                                             │ 拦截时间函数  │
-                                             └──────────────┘
+│  (控制器)    │     │ /dev/shm/        │     │  LD_PRELOAD  │
+└─────────────┘     │  openspeedy_shm  │     │ libopenspeedy│
+                    │ multiplier/enable│     │ 拦截时间函数  │
+                    └──────────────────┘     └──────────────┘
 ```
 
-- **共享内存**: `/dev/shm/openspeedy` (POSIX shm_open)
+- **共享内存**: `/dev/shm/openspeedy_shm` (POSIX `shm_open`)
 - **拦截方式**: `dlsym(RTLD_NEXT)` 获取原始函数指针
-- **时间缩放**: 仅缩放 `CLOCK_MONOTONIC`，不动 `CLOCK_REALTIME`
+- **时间缩放**: 仅缩放 `CLOCK_MONOTONIC*`，不动 `CLOCK_REALTIME`
+- **动态生效**: 修改倍率立即作用于已运行的被注入进程
+- **时钟连续**: 运行时改变倍率或重置时，虚拟单调时钟保持连续不回跳
+- **并发安全**: 共享内存使用 seqlock 协议，库内部无锁读取、线程安全
 
 ## 安装
 
@@ -29,9 +44,24 @@ OpenSpeedy 的 Linux 移植版 —— 开源免费的游戏变速工具。
 git clone git@github.com:Sunrise-Valley/openSpeedyWithLinux.git
 cd openSpeedyWithLinux
 make
+
+# 安装到系统（默认 /usr/local）
+sudo make install
+# 或安装到用户目录（无需 root）
+INSTALL_DIR=$HOME/.local make install
+
+# 打包发布文件（生成 /tmp/openspeedy-release/openspeedy-linux-v0.6.0.tar.gz）
+make release
 ```
 
-依赖: `gcc`, `make`, glibc (需要 `librt`, `libdl`, `libpthread`)
+`make install` 会安装：
+- 可执行文件：`speedctl`、`openspeedy`、`openspeedy-gui`
+- 动态库：`libopenspeedy.so`
+- 桌面入口：`io.github.sunrisevalley.OpenSpeedyLinux.desktop`
+- 应用图标：`io.github.sunrisevalley.OpenSpeedyLinux.svg`
+
+依赖: `gcc`, `make`, glibc（`librt`, `libdl`, `libpthread`, `libm`）
+GUI 额外依赖: `python3`, `python3-gi`, GTK 3，建议安装 `librsvg2-common`（图标渲染）
 
 ## 使用
 
@@ -45,11 +75,13 @@ openspeedy-gui
 ./gui/openspeedy-gui
 ```
 
-功能：
-- 🎚️ 滑块或输入框设置速度倍率（0.01x ~ 50x）
-- 📋 进程列表浏览
-- 📊 实时 CPU/内存/OS 信息
-- 🔗 LD_PRELOAD 状态指示
+界面与原版 OpenSpeedy 对齐：
+
+- 🎨 自定义标题栏：系统版本、CPU / RAM 环形监控、Bridge 状态徽章、窗口控制
+- 🧭 左侧导航：变速 / 设置 / 关于，底部浅色 / 深色主题切换
+- 🎚️ 速度倍率卡片：对数滑块（0.001x ~ 1000x）、点击数值直接输入、`原速` 复位
+- 📋 进程列表：PID、进程名称与命令行、架构徽章、内存占用、加速开关与实时搜索
+- ⚙️ 设置页：开机自启、静默启动、关闭隐藏到托盘、显示系统进程
 - 📌 系统托盘 + 开机自启
 
 ### 命令行
@@ -61,13 +93,16 @@ openspeedy-gui
 # 设置 2 倍速
 ./build/speedctl set 2.0
 
-# 对目标程序应用变速
+# 对目标程序应用变速（需在启动前设置 LD_PRELOAD）
 LD_PRELOAD=./build/libopenspeedy.so ./your_game
 
-# 或使用 run 子命令（自动设置 LD_PRELOAD）
+# 或使用 run 子命令（自动设置 LD_PRELOAD 路径）
 ./build/speedctl run ./your_game
 
-# 禁用变速
+# 一键启动脚本（安装后为 openspeedy <倍率> <程序>）
+./gui/openspeedy 2.0 ./your_game
+
+# 禁用变速（保持当前倍率）
 ./build/speedctl off
 
 # 恢复原速
@@ -77,29 +112,51 @@ LD_PRELOAD=./build/libopenspeedy.so ./your_game
 make test
 ```
 
+> 注意：LD_PRELOAD 只对**新启动**的进程生效，无法附加到已经在运行的游戏。
+> 先设置倍率或直接使用 `speedctl run` / `openspeedy <倍率> <程序>` 启动。
+> 启动后仍可随时用 `speedctl set` 或 GUI 动态调整倍率。
+
+### 倍率范围
+
+支持 `0.001x ~ 1000x`（对数滑块，1x 为原速），超出范围会被拒绝。
+
 ## 拦截函数
 
 | 函数 | 策略 |
 |---|---|
 | `clock_gettime(CLOCK_MONOTONIC*)` | 按倍率缩放返回值 |
 | `clock_gettime(CLOCK_REALTIME)` | 透传（不缩放墙钟） |
-| `gettimeofday` | 透传 |
-| `time` | 透传 |
-| `sleep` | 按倍率缩短睡眠时间 |
-| `usleep` | 按倍率缩短睡眠时间 |
-| `nanosleep` | 按倍率缩短睡眠时间 |
-| `poll` | 按倍率缩短 timeout |
-| `select` | 按倍率缩短 timeout |
+| `gettimeofday` | 不拦截，直接透传 |
+| `time` | 不拦截，直接透传 |
+| `sleep` | 按倍率缩短/延长睡眠时间 |
+| `usleep` | 按倍率缩短/延长睡眠时间 |
+| `nanosleep` | 按倍率缩放，中断时剩余时间换算回虚拟时间 |
+| `clock_nanosleep` | 相对/绝对 (MONOTONIC) 超时均按虚拟时钟换算 |
+| `poll` / `ppoll` | 按倍率缩放 timeout |
+| `select` | 按倍率缩放 timeout 并回写虚拟剩余时间 |
+| `epoll_wait` / `epoll_pwait` / `epoll_pwait2` | 按倍率缩放 timeout |
 
 详见 [docs/Hooked-Functions.md](docs/Hooked-Functions.md)
 
 ## 测试
 
 ```bash
+make test
+```
+
+测试套件覆盖：
+- 无变速基线（1.0x）
+- 2x 与 0.5x 下所有拦截函数的虚拟/真实耗时验证
+- 运行时动态切换倍率/关闭/重置的时钟连续性（不回跳）
+- `speedctl run` 与参数校验
+
+单项测试程序：
+
+```bash
 # 无变速：sleep(2) = 2s
 ./build/test_sleep
 
-# 2倍速：sleep(2) 实际睡 1s，clock_gettime 报告 2s
+# 2倍速：sleep(2) 实际睡 1s，虚拟时钟推进 2s
 ./build/speedctl set 2.0
 LD_PRELOAD=./build/libopenspeedy.so ./build/test_sleep
 
@@ -118,4 +175,4 @@ LD_PRELOAD=./build/libopenspeedy.so ./build/test_time
 
 ## 许可证
 
-GNU GPL v3 — 与原版 OpenSpeedy 保持一致
+GNU GPL v3 — 与原版 OpenSpeedy 保持一致，见 [LICENSE](LICENSE)

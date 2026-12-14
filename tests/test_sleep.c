@@ -3,24 +3,28 @@
 #include <unistd.h>
 #include <time.h>
 
-int main()
+int main(void)
 {
-    struct timespec start, end;
-    double elapsed;
+    struct timespec start, end, rstart, rend;
+    double elapsed, real_elapsed;
 
     clock_gettime(CLOCK_MONOTONIC, &start);
+    clock_gettime(CLOCK_REALTIME, &rstart);
 
     printf("Sleeping for 2 seconds...\n");
     sleep(2);
 
     clock_gettime(CLOCK_MONOTONIC, &end);
+    clock_gettime(CLOCK_REALTIME, &rend);
 
     elapsed = (end.tv_sec - start.tv_sec) +
               (end.tv_nsec - start.tv_nsec) / 1e9;
+    real_elapsed = (rend.tv_sec - rstart.tv_sec) +
+                   (rend.tv_nsec - rstart.tv_nsec) / 1e9;
 
-    printf("Elapsed (real): %.3f seconds\n", elapsed);
-    printf("With 2x speed: clock_gettime shows 2x elapsed (game sees 2s in 1s)\n");
-    printf("Without speed:  clock_gettime shows real elapsed (~2s)\n");
+    printf("Elapsed (virtual): %.3f seconds\n", elapsed);
+    printf("Elapsed (real):    %.3f seconds\n", real_elapsed);
+    printf("Without speed both are ~2s; at 2x real is ~1s and virtual ~2s\n");
 
     return 0;
 }

@@ -7,14 +7,55 @@
 set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SPEEDCTL="$HERE/speedctl"
-LIB="$HERE/libopenspeedy.so"
+APP_NAME="OpenSpeedy Linux"
+
+VERSION=""
+for vfile in "$HERE/VERSION" "$HERE/../share/openspeedy-linux/VERSION"; do
+    if [ -r "$vfile" ]; then
+        VERSION="$(tr -d '[:space:]' < "$vfile")"
+        break
+    fi
+done
+if [ -z "$VERSION" ]; then
+    VERSION="0.6.0"
+fi
+
+# Locate speedctl (same directory, sibling bin, build dir, or PATH)
+SPEEDCTL=""
+for cand in "$HERE/speedctl" "$HERE/../bin/speedctl" "$HERE/../build/speedctl"; do
+    if [ -x "$cand" ]; then
+        SPEEDCTL="$cand"
+        break
+    fi
+done
+if [ -z "$SPEEDCTL" ] && command -v speedctl >/dev/null 2>&1; then
+    SPEEDCTL="$(command -v speedctl)"
+fi
+if [ -z "$SPEEDCTL" ]; then
+    echo "错误: 找不到 speedctl" >&2
+    exit 1
+fi
+
+# Locate libopenspeedy.so (build dir, sibling lib, or system lib)
+LIB=""
+for cand in "$HERE/libopenspeedy.so" "$HERE/../lib/libopenspeedy.so" \
+            "$HERE/../build/libopenspeedy.so" \
+            "/usr/local/lib/libopenspeedy.so" "/usr/lib/libopenspeedy.so"; do
+    if [ -r "$cand" ]; then
+        LIB="$(cd "$(dirname "$cand")" && pwd)/$(basename "$cand")"
+        break
+    fi
+done
+if [ -z "$LIB" ]; then
+    echo "错误: 找不到 libopenspeedy.so (先运行 make)" >&2
+    exit 1
+fi
 
 if [ $# -lt 2 ]; then
     cat <<EOF
-OpenSpeedy Linux v0.5.0 — 游戏变速工具
+$APP_NAME v$VERSION — 游戏变速工具
 
-用法:  openspeedy <倍率> <程序> [参数...]
+用法:  openspeedy <倍率> <程序> [参数...]   (倍率 0.001 ~ 1000)
 
 示例:
   openspeedy 2.0 ./my_game          2倍速运行
@@ -35,6 +76,6 @@ shift
 # 设置速度
 "$SPEEDCTL" set "$MULT"
 
-# 启动游戏（带 LD_PRELOAD）
-export LD_PRELOAD="$LIB"
+# 启动游戏（带 LD_PRELOAD，保留已有的预加载库）
+export LD_PRELOAD="$LIB${LD_PRELOAD:+ $LD_PRELOAD}"
 exec "$@"

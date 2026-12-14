@@ -3,12 +3,12 @@
 #include <unistd.h>
 #include <time.h>
 
-int main()
+int main(void)
 {
     struct timespec t1, t2, t3, t4;
     double elapsed_mono, elapsed_real;
 
-    /* Measure 1 second of real sleep */
+    /* Measure 1 virtual second of sleep */
     clock_gettime(CLOCK_MONOTONIC, &t1);
     clock_gettime(CLOCK_REALTIME, &t3);
     sleep(1);
@@ -22,7 +22,7 @@ int main()
 
     printf("CLOCK_MONOTONIC elapsed: %.3f seconds\n", elapsed_mono);
     printf("CLOCK_REALTIME elapsed:  %.3f seconds\n", elapsed_real);
-    printf("With 2x speed, MONOTONIC should be ~2.0s, REALTIME ~1.0s\n");
+    printf("At 2x: MONOTONIC ~1.0s (requested), REALTIME ~0.5s (wall clock)\n");
 
     return 0;
 }

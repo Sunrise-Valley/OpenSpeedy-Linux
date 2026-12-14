@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=OpenSpeedy Linux
+Name[zh_CN]=OpenSpeedy Linux 变速器
+GenericName=Game Speed Modifier
+GenericName[zh_CN]=游戏变速工具
+Comment=Open-source game speed modifier based on LD_PRELOAD
+Comment[zh_CN]=基于 LD_PRELOAD 的开源游戏变速工具
+Exec=/usr/local/bin/openspeedy-gui
+Icon=io.github.sunrisevalley.OpenSpeedyLinux
+Terminal=false
+Categories=Game;Utility;
+Keywords=speed;game;变速;加速;
+StartupNotify=true
+StartupWMClass=io.github.sunrisevalley.OpenSpeedyLinux

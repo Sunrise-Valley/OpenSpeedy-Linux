@@ -1,636 +1,2281 @@
 #!/usr/bin/env python3
-"""OpenSpeedy Linux GUI — GTK3 speed modifier control panel."""
+"""OpenSpeedy Linux GUI — GTK3 control panel.
+
+Layout and styling mirror the original OpenSpeedy (Windows/Tauri) UI:
+custom title bar with system stats and bridge badges, a left navigation rail
+(变速 / 设置 / 关于 + theme switch), a speed card with a logarithmic slider,
+and a process list with per-process acceleration toggles.
+"""
+import json
+import math
+import mmap
 import os
-import sys
-import ctypes
+import platform
+import shlex
+import shutil
 import struct
+import sys
 import threading
-import time
-import subprocess
+from string import Template
 
 import gi
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("GLib", "2.0")
-from gi.repository import Gtk, GLib, Gdk, Gio
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, Gdk, GLib, GdkPixbuf  # noqa: E402
 
 # ── Shared memory protocol (must match include/openspeedy.h) ──────
 SHM_NAME = "/openspeedy_shm"
+SHM_PATH = f"/dev/shm{SHM_NAME}"
 SHM_SIZE = 4096
+PROTOCOL_VERSION = 2
+MIN_MULTIPLIER = 0.001
+MAX_MULTIPLIER = 1000.0
+SLIDER_MIN = -3.0
+SLIDER_MAX = 3.0
+APP_NAME = "OpenSpeedy Linux"
+APP_ID = "io.github.sunrisevalley.OpenSpeedyLinux"
+DEFAULT_APP_VERSION = "0.6.0"
 
-class SpeedState(ctypes.Structure):
-    _fields_ = [
-        ("multiplier", ctypes.c_double),
-        ("enabled", ctypes.c_int),
-        ("cmd_seq", ctypes.c_uint64),
-        ("version", ctypes.c_uint32),
-        ("controller_pid", ctypes.c_int),
+
+def _read_version():
+    env = os.environ.get("OPENSPEEDY_VERSION")
+    if env and env.strip():
+        return env.strip()
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+    except NameError:
+        here = os.path.dirname(os.path.abspath(sys.argv[0]))
+    for candidate in (
+        os.path.join(here, "VERSION"),
+        os.path.join(here, "..", "VERSION"),
+        os.path.join(here, "..", "share", "openspeedy-linux", "VERSION"),
+    ):
+        try:
+            with open(candidate, "r", encoding="utf-8") as f:
+                version = f.read().strip()
+            if version:
+                return version
+        except OSError:
+            pass
+    return DEFAULT_APP_VERSION
+
+
+APP_VERSION = _read_version()
+
+OFF_MULTIPLIER = 0
+OFF_ENABLED = 8
+OFF_CMD_SEQ = 16
+OFF_VERSION = 24
+OFF_PID = 28
+STATE_SIZE = 32
+
+CONFIG_DIR = os.path.expanduser("~/.config/openspeedy-linux")
+LEGACY_CONFIG_DIR = os.path.expanduser("~/.config/openspeedy-gui")
+SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
+LEGACY_SETTINGS_PATH = os.path.join(LEGACY_CONFIG_DIR, "settings.json")
+AUTOSTART_PATH = os.path.expanduser(f"~/.config/autostart/{APP_ID}.desktop")
+LEGACY_AUTOSTART_PATH = os.path.expanduser("~/.config/autostart/openspeedy.desktop")
+
+DEFAULT_SETTINGS = {
+    "theme": "light",
+    "autostart": False,
+    "silent_autostart": False,
+    "hide_to_tray": True,
+    "show_system": True,
+}
+
+LIGHT = {
+    "bg": "#F5F6FA", "paper": "#FFFFFF", "text": "#1F2328", "muted": "#6B7280",
+    "disabled": "#9CA3AF", "divider": "#E3E6EC", "divider_soft": "#EEF0F4",
+    "primary": "#5C6BC0", "primary_hover": "#4E5BB0", "secondary": "#00838F",
+    "warning": "#ED6C02", "error": "#D32F2F", "success": "#43A047",
+    "selected": "#EEF0F4", "hover": "#F3F4F7", "track": "#DDE1E8",
+    "fast_bg": "rgba(0,131,143,0.12)", "slow_bg": "rgba(237,108,2,0.12)",
+    "normal_bg": "rgba(92,107,192,0.10)",
+    "toggle_off": "#C4C8D0", "arch_bg": "rgba(0,131,143,0.10)",
+    "search_bg": "#FFFFFF", "search_border": "#D9DEE7",
+    "pill_off": "#9AA1AC", "nav_selected_bg": "#F4F5FB",
+}
+DARK = {
+    "bg": "#0D1117", "paper": "#161B22", "text": "#E6EDF3", "muted": "#8B949E",
+    "disabled": "#6E7681", "divider": "#30363D", "divider_soft": "#21262D",
+    "primary": "#7986CB", "primary_hover": "#8E9AE0", "secondary": "#4DD0E1",
+    "warning": "#FFA726", "error": "#F85149", "success": "#3FB950",
+    "selected": "#1F2937", "hover": "#1C232C", "track": "#30363D",
+    "fast_bg": "rgba(77,208,225,0.12)", "slow_bg": "rgba(255,167,38,0.12)",
+    "normal_bg": "rgba(121,134,203,0.16)",
+    "toggle_off": "#3A4048", "arch_bg": "rgba(77,208,225,0.14)",
+    "search_bg": "#0D1117", "search_border": "#30363D",
+    "pill_off": "#4B5563", "nav_selected_bg": "#1B2029",
+}
+
+COL_PID = 84
+COL_ARCH = 86
+COL_MEM = 110
+COL_TOGGLE = 86
+
+
+# ── Settings & autostart ──────────────────────────────────────────
+
+def load_settings():
+    settings = dict(DEFAULT_SETTINGS)
+    for path in (SETTINGS_PATH, LEGACY_SETTINGS_PATH):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for key in DEFAULT_SETTINGS:
+                    if key in data:
+                        settings[key] = data[key]
+                break
+        except (OSError, ValueError):
+            continue
+    settings["autostart"] = (
+        os.path.exists(AUTOSTART_PATH) or
+        os.path.exists(LEGACY_AUTOSTART_PATH))
+    return settings
+
+
+def save_settings(settings):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_PATH)
+    except OSError:
+        pass
+
+
+def self_path():
+    arg0 = sys.argv[0]
+    if os.path.isabs(arg0) and os.path.exists(arg0):
+        return os.path.realpath(arg0)
+    found = shutil.which(arg0)
+    if found:
+        return os.path.realpath(found)
+    return os.path.realpath(os.path.abspath(arg0))
+
+
+def desktop_quote(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_autostart(settings):
+    try:
+        if not settings.get("autostart"):
+            for path in (AUTOSTART_PATH, LEGACY_AUTOSTART_PATH):
+                if os.path.exists(path):
+                    os.remove(path)
+            return True, None
+        os.makedirs(os.path.dirname(AUTOSTART_PATH), exist_ok=True)
+        exec_line = desktop_quote(self_path())
+        if settings.get("silent_autostart"):
+            exec_line += " --hidden"
+        content = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={APP_NAME}\n"
+            "Name[zh_CN]=OpenSpeedy Linux 变速器\n"
+            "Comment=Open-source game speed modifier based on LD_PRELOAD\n"
+            f"Exec={exec_line}\n"
+            f"Icon={APP_ID}\n"
+            "Terminal=false\n"
+            "Categories=Game;Utility;\n"
+            "StartupNotify=true\n"
+            f"StartupWMClass={APP_ID}\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+        with open(AUTOSTART_PATH, "w", encoding="utf-8") as f:
+            f.write(content)
+        if (LEGACY_AUTOSTART_PATH != AUTOSTART_PATH and
+                os.path.exists(LEGACY_AUTOSTART_PATH)):
+            os.remove(LEGACY_AUTOSTART_PATH)
+        return True, None
+    except OSError as e:
+        return False, str(e)
+
+
+def find_library():
+    env = os.environ.get("OPENSPEEDY_LIB")
+    if env and os.access(env, os.R_OK):
+        return env
+    here = os.path.dirname(self_path())
+    candidates = [
+        os.path.join(here, "libopenspeedy.so"),
+        os.path.join(here, "..", "lib", "libopenspeedy.so"),
+        os.path.join(here, "..", "build", "libopenspeedy.so"),
+        os.path.abspath("build/libopenspeedy.so"),
+        "/usr/local/lib/libopenspeedy.so",
+        "/usr/lib/libopenspeedy.so",
+        "/usr/lib64/libopenspeedy.so",
     ]
+    for path in candidates:
+        if os.access(path, os.R_OK):
+            return os.path.abspath(path)
+    return None
+
+
+def find_speedctl():
+    here = os.path.dirname(self_path())
+    candidates = [
+        os.path.join(here, "speedctl"),
+        os.path.join(here, "..", "bin", "speedctl"),
+        os.path.join(here, "..", "build", "speedctl"),
+        os.path.abspath("build/speedctl"),
+    ]
+    for path in candidates:
+        if os.access(path, os.X_OK):
+            return os.path.abspath(path)
+    return shutil.which("speedctl")
+
+
+# ── Shared memory (protocol v2 seqlock) ───────────────────────────
+
+class SpeedState:
+    __slots__ = ("multiplier", "enabled", "cmd_seq", "version", "controller_pid")
+
+    def __init__(self):
+        self.multiplier = 1.0
+        self.enabled = 0
+        self.cmd_seq = 0
+        self.version = PROTOCOL_VERSION
+        self.controller_pid = 0
+
 
 def read_speed_state():
-    """Read speed state from shared memory. Returns SpeedState or None."""
     try:
-        fd = os.open(f"/dev/shm{SHM_NAME}", os.O_RDONLY)
-        data = os.read(fd, ctypes.sizeof(SpeedState))
-        os.close(fd)
-        return SpeedState.from_buffer_copy(data)
-    except (OSError, FileNotFoundError):
+        fd = os.open(SHM_PATH, os.O_RDONLY)
+    except OSError:
         return None
-
-def write_speed_state(state):
-    """Write speed state to shared memory. Returns True on success."""
     try:
-        fd = os.open(f"/dev/shm{SHM_NAME}", os.O_RDWR | os.O_CREAT, 0o666)
-        os.ftruncate(fd, SHM_SIZE)
-        os.pwrite(fd, bytes(state), 0)
+        st = os.fstat(fd)
+        if st.st_size < STATE_SIZE:
+            return None
+        mm = mmap.mmap(fd, STATE_SIZE, access=mmap.ACCESS_READ)
+    except (OSError, ValueError):
         os.close(fd)
+        return None
+    try:
+        for _ in range(32):
+            version = struct.unpack_from("<I", mm, OFF_VERSION)[0]
+            seq1 = struct.unpack_from("<Q", mm, OFF_CMD_SEQ)[0]
+            if version >= PROTOCOL_VERSION and (seq1 & 1):
+                continue
+            multiplier = struct.unpack_from("<d", mm, OFF_MULTIPLIER)[0]
+            enabled = struct.unpack_from("<i", mm, OFF_ENABLED)[0]
+            pid = struct.unpack_from("<i", mm, OFF_PID)[0]
+            seq2 = struct.unpack_from("<Q", mm, OFF_CMD_SEQ)[0]
+            if seq1 == seq2 and (version < PROTOCOL_VERSION or not (seq2 & 1)):
+                state = SpeedState()
+                state.multiplier = multiplier
+                state.enabled = enabled
+                state.cmd_seq = seq2
+                state.version = version
+                state.controller_pid = pid
+                return state
+        return None
+    finally:
+        mm.close()
+        os.close(fd)
+
+
+def _write_state(multiplier=None, enabled=None, disable=False):
+    try:
+        fd = os.open(SHM_PATH, os.O_RDWR | os.O_CREAT, 0o666)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if st.st_size < SHM_SIZE:
+            os.ftruncate(fd, SHM_SIZE)
+        mm = mmap.mmap(fd, SHM_SIZE, access=mmap.ACCESS_WRITE)
+    except (OSError, ValueError):
+        os.close(fd)
+        return False
+    try:
+        version = struct.unpack_from("<I", mm, OFF_VERSION)[0]
+        if version != PROTOCOL_VERSION:
+            struct.pack_into("<d", mm, OFF_MULTIPLIER, 1.0)
+            struct.pack_into("<i", mm, OFF_ENABLED, 0)
+            struct.pack_into("<Q", mm, OFF_CMD_SEQ, 0)
+            struct.pack_into("<i", mm, OFF_PID, os.getpid())
+            struct.pack_into("<I", mm, OFF_VERSION, PROTOCOL_VERSION)
+
+        seq = struct.unpack_from("<Q", mm, OFF_CMD_SEQ)[0] & ~1
+        struct.pack_into("<Q", mm, OFF_CMD_SEQ, seq | 1)
+
+        if disable:
+            current = struct.unpack_from("<d", mm, OFF_MULTIPLIER)[0]
+            if not math.isfinite(current) or current <= 0.0:
+                current = 1.0
+            multiplier = current
+            enabled = 0
+        if multiplier is None:
+            multiplier = 1.0
+        multiplier = min(max(float(multiplier), MIN_MULTIPLIER), MAX_MULTIPLIER)
+        if enabled is None:
+            enabled = 1 if multiplier != 1.0 else 0
+
+        struct.pack_into("<d", mm, OFF_MULTIPLIER, multiplier)
+        struct.pack_into("<i", mm, OFF_ENABLED, int(enabled))
+        struct.pack_into("<i", mm, OFF_PID, os.getpid())
+        struct.pack_into("<Q", mm, OFF_CMD_SEQ, seq + 2)
+        mm.flush()
         return True
+    except Exception:
+        return False
+    finally:
+        mm.close()
+        os.close(fd)
+
+
+def set_speed(multiplier):
+    return _write_state(multiplier=multiplier,
+                        enabled=1 if multiplier != 1.0 else 0)
+
+
+def disable_speed():
+    if read_speed_state() is None:
+        return False
+    return _write_state(disable=True)
+
+
+# ── SVG icons / rings rendered through GdkPixbuf ──────────────────
+
+ICON_BODIES = {
+    "speed": ('<path d="M4.9 19.1a10 10 0 1 1 14.2 0"/>'
+              '<path d="M12 13l4-4"/>'
+              '<circle cx="12" cy="13" r="1.2" fill="{color}" stroke="none"/>'),
+    "gear": ('<circle cx="12" cy="12" r="3"/>'
+             '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83'
+             'l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0'
+             'v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83'
+             'l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09'
+             'A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83'
+             'l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09'
+             'a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83'
+             'l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4'
+             'h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
+    "info": ('<circle cx="12" cy="12" r="10"/>'
+             '<line x1="12" y1="16" x2="12" y2="12"/>'
+             '<line x1="12" y1="8" x2="12.01" y2="8"/>'),
+    "chip": ('<rect x="4" y="4" width="16" height="16" rx="2"/>'
+             '<rect x="9" y="9" width="6" height="6"/>'
+             '<line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/>'
+             '<line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/>'
+             '<line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/>'
+             '<line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>'),
+    "sun": ('<circle cx="12" cy="12" r="5"/>'
+            '<line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/>'
+            '<line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>'
+            '<line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>'
+            '<line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/>'
+            '<line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>'
+            '<line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>'),
+    "moon": '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    "check": '<polyline points="20 6 9 17 4 12"/>',
+    "x": ('<line x1="18" y1="6" x2="6" y2="18"/>'
+          '<line x1="6" y1="6" x2="18" y2="18"/>'),
+    "refresh": ('<polyline points="23 4 23 10 17 10"/>'
+                '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>'),
+}
+
+_ICON_CACHE = {}
+_RING_CACHE = {}
+
+
+def make_icon_pixbuf(name, size, color):
+    key = (name, size, color)
+    if key in _ICON_CACHE:
+        return _ICON_CACHE[key]
+    body = ICON_BODIES.get(name)
+    if body is None:
+        return None
+    body = body.replace("{color}", color)
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+           f'viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2.1" '
+           f'stroke-linecap="round" stroke-linejoin="round">{body}</svg>')
+    try:
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.write(svg.encode("utf-8"))
+        loader.close()
+        pb = loader.get_pixbuf()
+    except Exception:
+        pb = None
+    _ICON_CACHE[key] = pb
+    return pb
+
+
+def ring_pixbuf(size, pct, color, track):
+    pct_i = max(0, min(100, int(round(pct))))
+    key = (size, pct_i, color, track)
+    if key in _RING_CACHE:
+        return _RING_CACHE[key]
+    half = size / 2.0
+    radius = half - 2.2
+    circ = 2.0 * math.pi * radius
+    dash = circ * pct_i / 100.0
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'viewBox="0 0 {size} {size}">'
+        f'<circle cx="{half}" cy="{half}" r="{radius:.2f}" fill="none" '
+        f'stroke="{track}" stroke-width="3.2"/>'
+        f'<circle cx="{half}" cy="{half}" r="{radius:.2f}" fill="none" '
+        f'stroke="{color}" stroke-width="3.2" stroke-linecap="round" '
+        f'stroke-dasharray="{dash:.2f} {circ:.2f}" '
+        f'transform="rotate(-90 {half} {half})"/>'
+        f'</svg>'
+    )
+    try:
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.write(svg.encode("utf-8"))
+        loader.close()
+        pb = loader.get_pixbuf()
+    except Exception:
+        pb = None
+    _RING_CACHE[key] = pb
+    return pb
+
+
+_LOGO_CACHE = {}
+
+
+def make_app_logo_pixbuf(size=64):
+    """Rounded teal square with the white speedometer glyph (app icon)."""
+    key = size
+    if key in _LOGO_CACHE:
+        return _LOGO_CACHE[key]
+    speed_body = ICON_BODIES["speed"].replace("{color}", "#FFFFFF")
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'viewBox="0 0 128 128">'
+        f'<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0" stop-color="#00838F"/>'
+        f'<stop offset="1" stop-color="#006064"/></linearGradient></defs>'
+        f'<rect width="128" height="128" rx="28" fill="url(#bg)"/>'
+        f'<g transform="translate(28 28) scale(3)" fill="none" stroke="#FFFFFF" '
+        f'stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">'
+        f'{speed_body}</g></svg>'
+    )
+    try:
+        loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+        loader.write(svg.encode("utf-8"))
+        loader.close()
+        pb = loader.get_pixbuf()
+    except Exception:
+        pb = None
+    _LOGO_CACHE[key] = pb
+    return pb
+
+
+def init_app_identity():
+    try:
+        GLib.set_prgname(APP_ID)
+    except Exception:
+        pass
+    try:
+        GLib.set_application_name(APP_NAME)
+    except Exception:
+        pass
+    try:
+        Gdk.set_program_class(APP_ID)
+    except Exception:
+        pass
+
+
+class IconView(Gtk.Image):
+    def __init__(self, name, size=18, color="#000000"):
+        super().__init__()
+        self._name = name
+        self._size = size
+        self._color = color
+        self.set_valign(Gtk.Align.CENTER)
+        self.update(color=color)
+
+    def update(self, name=None, size=None, color=None):
+        if name is not None:
+            self._name = name
+        if size is not None:
+            self._size = size
+        if color is not None:
+            self._color = color
+        pb = make_icon_pixbuf(self._name, self._size, self._color)
+        if pb is not None:
+            self.set_from_pixbuf(pb)
+        else:
+            fallback = {
+                "speed": "preferences-system-time-symbolic",
+                "gear": "emblem-system-symbolic",
+                "info": "help-about-symbolic",
+                "chip": "applications-system-symbolic",
+                "sun": "weather-clear-symbolic",
+                "moon": "weather-clear-night-symbolic",
+                "check": "object-select-symbolic",
+                "x": "window-close-symbolic",
+            }.get(self._name, "image-missing")
+            self.set_from_icon_name(fallback, Gtk.IconSize.BUTTON)
+
+
+# ── System info helpers ───────────────────────────────────────────
+
+def get_os_display():
+    pretty = "Linux"
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    pretty = line.split("=", 1)[1].strip().strip('"')
+                    break
+    except OSError:
+        pass
+    return f"{pretty} ({platform.release()})"
+
+
+class SystemSampler:
+    def __init__(self):
+        self.prev = None
+        self.os_display = get_os_display()
+
+    def sample(self):
+        cpu = 0.0
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as f:
+                fields = f.readline().split()
+            vals = [int(x) for x in fields[1:]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            if self.prev is not None:
+                di = idle - self.prev[0]
+                dt = total - self.prev[1]
+                if dt > 0:
+                    cpu = max(0.0, min(100.0, (1.0 - di / dt) * 100.0))
+            self.prev = (idle, total)
+        except (OSError, ValueError, IndexError):
+            pass
+
+        mem_total = mem_avail = 0
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        mem_total = int(line.split()[1])
+                    elif line.startswith("MemAvailable:"):
+                        mem_avail = int(line.split()[1])
+                    if mem_total and mem_avail:
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        ram_pct = 0.0
+        if mem_total > 0:
+            ram_pct = max(0.0, min(100.0, (mem_total - mem_avail) / mem_total * 100.0))
+        return {
+            "cpu": cpu,
+            "ram": ram_pct,
+            "mem_used_mb": (mem_total - mem_avail) / 1024.0,
+            "mem_total_mb": mem_total / 1024.0,
+        }
+
+
+def is_process_preloaded(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            if b"libopenspeedy" in f.read():
+                return True
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{pid}/maps", "r", errors="ignore") as f:
+            return "libopenspeedy.so" in f.read()
     except OSError:
         return False
 
-def set_speed(multiplier):
-    """Set the speed multiplier via shared memory."""
-    existing = read_speed_state()
-    if existing is None:
-        state = SpeedState()
-        state.version = 1
-        state.multiplier = 1.0
-        state.enabled = 0
-        state.cmd_seq = 0
-        state.controller_pid = os.getpid()
-    else:
-        state = existing
 
-    state.multiplier = multiplier
-    state.enabled = 1 if multiplier != 1.0 else 0
-    state.cmd_seq += 1
-    state.controller_pid = os.getpid()
-    return write_speed_state(state)
+_ARCH_CACHE = {}
 
-def disable_speed():
-    """Disable speed modifier but keep multiplier."""
-    existing = read_speed_state()
-    if existing is None:
-        return False
-    existing.enabled = 0
-    existing.cmd_seq += 1
-    return write_speed_state(existing)
 
-def get_system_info():
-    """Get CPU and memory usage from /proc."""
-    info = {"cpu": 0.0, "mem_used": 0.0, "mem_total": 0.0, "os": ""}
-
-    # OS version
+def get_arch(exe_path):
+    if not exe_path:
+        return ""
+    if exe_path in _ARCH_CACHE:
+        return _ARCH_CACHE[exe_path]
+    arch = ""
     try:
-        with open("/etc/os-release") as f:
-            for line in f:
-                if line.startswith("PRETTY_NAME="):
-                    info["os"] = line.split("=", 1)[1].strip().strip('"')
-                    break
-    except Exception:
-        info["os"] = "Linux"
-
-    # Memory (simple read from /proc/meminfo)
-    try:
-        mem_total = 0
-        mem_available = 0
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    mem_total = int(line.split()[1])
-                elif line.startswith("MemAvailable:"):
-                    mem_available = int(line.split()[1])
-                    break
-        info["mem_total"] = mem_total / 1024 / 1024  # Convert to GB
-        info["mem_used"] = (mem_total - mem_available) / 1024 / 1024
-    except Exception:
+        with open(exe_path, "rb") as f:
+            buf = f.read(20)
+        if len(buf) >= 20 and buf[:4] == b"\x7fELF":
+            ei_class = buf[4]
+            endian = "<" if buf[5] == 1 else ">"
+            machine = struct.unpack_from(endian + "H", buf, 18)[0]
+            if ei_class == 2 and machine == 0x3E:
+                arch = "x64"
+            elif ei_class == 1 and machine == 0x03:
+                arch = "x86"
+            elif ei_class == 2 and machine == 0xB7:
+                arch = "arm64"
+            elif ei_class == 1 and machine == 0x28:
+                arch = "arm"
+            elif ei_class == 2:
+                arch = "x64"
+    except OSError:
         pass
-
-    # CPU (simple sampling)
-    try:
-        with open("/proc/stat") as f:
-            fields = f.readline().split()
-        total = sum(int(x) for x in fields[1:])
-        idle = int(fields[4])
-        # Return idle% for now; caller computes usage
-        info["_cpu_idle"] = idle
-        info["_cpu_total"] = total
-    except Exception:
-        pass
-
-    return info
+    _ARCH_CACHE[exe_path] = arch
+    return arch
 
 
-# ── Process List ──────────────────────────────────────────────────
-def get_processes():
-    """Get list of running processes with PIDs and names."""
-    procs = []
-    try:
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                pid = int(entry)
-                with open(f"/proc/{pid}/comm") as f:
-                    name = f.read().strip()
-                procs.append((pid, name))
-            except (OSError, PermissionError):
-                continue
-    except Exception:
-        pass
-    return sorted(procs, key=lambda x: x[1].lower())
+def format_memory(kb):
+    if kb <= 0:
+        return "—"
+    if kb >= 1024 * 1024:
+        return f"{kb / (1024 * 1024):.1f} GB"
+    return f"{kb / 1024:.0f} MB"
 
 
-# ── Main Window ───────────────────────────────────────────────────
-class OpenSpeedyWindow(Gtk.Window):
+PASTEL_COUNT = 8
+
+
+class ProcessScanner:
     def __init__(self):
-        Gtk.Window.__init__(self, title="OpenSpeedy")
-        self.set_default_size(800, 600)
-        self.set_position(Gtk.WindowPosition.CENTER)
-        self.connect("delete-event", self.on_delete_event)
+        self.cache = {}
 
-        # CSS
-        css_provider = Gtk.CssProvider()
-        css_provider.load_from_data(b"""
-            .speed-label { font-size: 24px; font-weight: bold; }
-            .speed-value { font-size: 20px; color: #3584e4; }
-            .group-title { font-weight: bold; font-size: 13px; }
-            .info-label { font-size: 12px; }
-            .info-value { font-size: 12px; }
-            .status-ok { color: #33d17a; }
-            .status-err { color: #e01b24; }
-            .statusbar { font-size: 11px; }
-        """)
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), css_provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    def _static_info(self, pid):
+        try:
+            uid = os.stat(f"/proc/{pid}").st_uid
+            with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+        except OSError:
+            return None
+        exe = ""
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            pass
+        cmdline = []
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                raw = f.read()
+            cmdline = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        except OSError:
+            pass
+        name = os.path.basename(exe) if exe else comm
+        if not name:
+            name = comm or f"pid-{pid}"
+        subtitle = " ".join(cmdline) if cmdline else exe
+        if subtitle == name:
+            subtitle = exe or ""
+        return {
+            "name": name,
+            "subtitle": subtitle,
+            "exe": exe,
+            "cmdline": cmdline,
+            "arch": get_arch(exe),
+            "preloaded": is_process_preloaded(pid),
+            "uid": uid,
+            "color": sum(ord(c) for c in name) % PASTEL_COUNT,
+        }
 
-        self._prev_cpu = None
-        self.slider_dragging = False
+    @staticmethod
+    def _read_rss_kb(pid):
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+        return 0
 
-        self._build_ui()
-        self._start_refresh_timer()
+    def scan(self, show_system=True):
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return []
+        pids = []
+        alive = set()
+        for entry in entries:
+            if entry.isdigit():
+                pid = int(entry)
+                pids.append(pid)
+                alive.add(pid)
+        for key in list(self.cache.keys()):
+            if key not in alive:
+                del self.cache[key]
 
-    def _build_ui(self):
-        # ── Main vertical box ──
-        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.add(main_box)
+        results = []
+        for pid in pids:
+            info = self.cache.get(pid)
+            if info is None:
+                info = self._static_info(pid)
+                if info is None:
+                    continue
+                self.cache[pid] = info
+            if not show_system and info["uid"] == 0:
+                continue
+            item = dict(info)
+            item["pid"] = pid
+            mem_kb = self._read_rss_kb(pid)
+            item["memory"] = format_memory(mem_kb)
+            item["search"] = f"{pid} {info['name']} {info['subtitle']}".lower()
+            results.append(item)
+        return results
 
-        # ── Header bar area (menu + title) ──
-        header = Gtk.HeaderBar()
-        header.set_show_close_button(True)
-        header.set_title("OpenSpeedy")
-        header.set_subtitle("Linux Edition")
 
-        # About button
-        about_btn = Gtk.Button.new_from_icon_name(
-            "help-about-symbolic", Gtk.IconSize.BUTTON)
-        about_btn.connect("clicked", self._on_about)
-        header.pack_end(about_btn)
+# ── Small custom widgets ──────────────────────────────────────────
 
-        # Reset button
-        reset_btn = Gtk.Button.new_with_label("重置")
-        reset_btn.connect("clicked", self._on_reset)
-        header.pack_start(reset_btn)
+class ToggleSwitch(Gtk.Switch):
+    """Gtk.Switch with a simple callback and silent programmatic updates."""
 
-        self.set_titlebar(header)
+    def __init__(self, active=False, on_change=None):
+        super().__init__()
+        self.on_change = on_change
+        self._inhibit = True
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_halign(Gtk.Align.CENTER)
+        self.set_can_focus(False)
+        self.get_style_context().add_class("toggle")
+        self.set_active(bool(active))
+        self._inhibit = False
+        self.connect("notify::active", self._on_notify)
 
-        # ── Content area ──
-        content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        content.set_border_width(12)
-        main_box.pack_start(content, True, True, 0)
+    def _on_notify(self, *_args):
+        if self._inhibit:
+            return
+        new_state = self.get_active()
+        # Defer the callback out of the property notification; callbacks may
+        # run modal dialogs or rewrite shared memory.
+        GLib.idle_add(self._dispatch_change, new_state)
 
-        # ── LEFT: Speed control ──
-        left_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        left_panel.set_size_request(220, -1)
-        content.pack_start(left_panel, False, False, 0)
+    def _dispatch_change(self, new_state):
+        if self.get_active() != new_state:
+            return False
+        if self.on_change is not None:
+            accepted = self.on_change(new_state)
+            if accepted is False:
+                self.set_active_silent(not new_state)
+        return False
 
-        # Speed group frame
-        speed_frame = Gtk.Frame()
-        speed_frame.set_label("⚡ 变速速率")
-        speed_frame.get_label_widget().get_style_context().add_class("group-title")
-        left_panel.pack_start(speed_frame, True, True, 0)
+    def set_active_silent(self, active):
+        active = bool(active)
+        if self.get_active() == active:
+            return
+        self._inhibit = True
+        self.set_active(active)
+        self._inhibit = False
 
-        speed_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        speed_box.set_border_width(10)
-        speed_frame.add(speed_box)
 
-        # Auto-start checkbox
-        self.autostart_cb = Gtk.CheckButton.new_with_label("开机自启")
-        self.autostart_cb.connect("toggled", self._on_autostart_toggle)
-        self.autostart_cb.set_active(self._check_autostart())
-        speed_box.pack_start(self.autostart_cb, False, False, 0)
+class RingStat(Gtk.Box):
+    def __init__(self, label, palette):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.palette = palette
+        self.value = 0.0
+        self.get_style_context().add_class("stat-box")
+        self.image = Gtk.Image()
+        self.image.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.image, False, False, 0)
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        text_box.set_valign(Gtk.Align.CENTER)
+        self.value_label = Gtk.Label(label="0%")
+        self.value_label.get_style_context().add_class("ring-val")
+        self.value_label.set_xalign(0)
+        self.unit_label = Gtk.Label(label=label)
+        self.unit_label.get_style_context().add_class("ring-unit")
+        self.unit_label.set_xalign(0)
+        text_box.pack_start(self.value_label, False, False, 0)
+        text_box.pack_start(self.unit_label, False, False, 0)
+        self.pack_start(text_box, False, False, 0)
+        self._refresh()
 
-        # Speed slider (vertical)
-        slider_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        speed_box.pack_start(slider_box, True, True, 0)
+    def set_value(self, value):
+        self.value = max(0.0, min(100.0, value))
+        self.value_label.set_text(f"{self.value:.0f}%")
+        self._refresh()
 
-        self.slider = Gtk.Scale.new_with_range(
-            Gtk.Orientation.VERTICAL, -50, 400, 1)
-        self.slider.set_inverted(True)  # Top = max speed
-        self.slider.set_value(0)
-        self.slider.set_size_request(60, 250)
-        self.slider.set_draw_value(False)
-        self.slider.add_mark(0, Gtk.PositionType.RIGHT, "1x")
-        self.slider.add_mark(100, Gtk.PositionType.RIGHT, "2x")
-        self.slider.add_mark(200, Gtk.PositionType.RIGHT, "5x")
-        self.slider.add_mark(300, Gtk.PositionType.RIGHT, "10x")
-        self.slider.add_mark(400, Gtk.PositionType.RIGHT, "50x")
-        self.slider.connect("value-changed", self._on_slider_changed)
-        self.slider.connect("button-press-event", lambda w, e: setattr(self, 'slider_dragging', True))
-        self.slider.connect("button-release-event", self._on_slider_released)
-        slider_box.pack_start(self.slider, False, False, 0)
+    def set_palette(self, palette):
+        self.palette = palette
+        self._refresh()
 
-        # Speed multiplier display + spinbox
-        speed_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        slider_box.pack_start(speed_info, True, True, 0)
+    def _refresh(self):
+        p = self.palette
+        v = self.value
+        color = p["error"] if v > 80 else (p["warning"] if v > 60 else p["primary"])
+        pb = ring_pixbuf(28, v, color, p["divider"])
+        if pb is not None:
+            self.image.set_from_pixbuf(pb)
+            self.image.show()
 
-        self.speed_label = Gtk.Label(label="✖️1.00倍")
-        self.speed_label.get_style_context().add_class("speed-label")
-        self.speed_label.set_xalign(0)
-        speed_info.pack_start(self.speed_label, False, False, 0)
 
-        spin_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        speed_info.pack_start(spin_row, False, False, 0)
+def make_pill(app, text, ok, tooltip):
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+    box.get_style_context().add_class("pill")
+    box.get_style_context().add_class("ok" if ok else "off")
+    icon = IconView("check" if ok else "x", 11, "#FFFFFF")
+    box.pack_start(icon, False, False, 0)
+    label = Gtk.Label(label=text)
+    box.pack_start(label, False, False, 0)
+    box.set_tooltip_text(tooltip)
+    return box
 
-        self.spinbox = Gtk.SpinButton.new_with_range(0.01, 100.0, 0.1)
-        self.spinbox.set_value(1.0)
-        self.spinbox.set_digits(2)
-        self.spinbox.connect("value-changed", self._on_spinbox_changed)
-        self.spinbox.connect("activate", self._on_spinbox_activate)
-        spin_row.pack_start(self.spinbox, True, True, 0)
 
-        apply_btn = Gtk.Button.new_with_label("应用")
-        apply_btn.connect("clicked", self._on_apply_clicked)
-        spin_row.pack_start(apply_btn, False, False, 0)
+class NavButton(Gtk.Button):
+    def __init__(self, label, icon_name, palette, on_click):
+        super().__init__()
+        self._label_text = label
+        self._icon_name = icon_name
+        self._palette = palette
+        self._selected = False
+        self.set_relief(Gtk.ReliefStyle.NONE)
+        self.set_can_focus(False)
+        self.get_style_context().add_class("nav-btn")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+        self.icon = IconView(icon_name, 22, palette["muted"])
+        self.label = Gtk.Label(label=label)
+        self.label.get_style_context().add_class("nav-label")
+        box.pack_start(self.icon, False, False, 0)
+        box.pack_start(self.label, False, False, 0)
+        self.add(box)
+        self.connect("clicked", lambda *_: on_click())
 
-        # ── System info panel ──
-        sys_frame = Gtk.Frame()
-        sys_frame.set_label("📊 系统信息")
-        sys_frame.get_label_widget().get_style_context().add_class("group-title")
-        left_panel.pack_start(sys_frame, False, False, 0)
-
-        sys_grid = Gtk.Grid()
-        sys_grid.set_border_width(8)
-        sys_grid.set_row_spacing(6)
-        sys_grid.set_column_spacing(8)
-        sys_frame.add(sys_grid)
-
-        # OS
-        os_icon = Gtk.Label(label="🖥️")
-        sys_grid.attach(os_icon, 0, 0, 1, 1)
-        os_lbl = Gtk.Label(label="操作系统")
-        os_lbl.set_xalign(0)
-        sys_grid.attach(os_lbl, 1, 0, 1, 1)
-        self.os_value = Gtk.Label(label="Linux")
-        self.os_value.set_xalign(1)
-        self.os_value.get_style_context().add_class("info-value")
-        sys_grid.attach(self.os_value, 2, 0, 1, 1)
-
-        # CPU
-        cpu_icon = Gtk.Label(label="🔥")
-        sys_grid.attach(cpu_icon, 0, 1, 1, 1)
-        cpu_lbl = Gtk.Label(label="CPU")
-        cpu_lbl.set_xalign(0)
-        sys_grid.attach(cpu_lbl, 1, 1, 1, 1)
-        self.cpu_value = Gtk.Label(label="0.0%")
-        self.cpu_value.set_xalign(1)
-        self.cpu_value.get_style_context().add_class("info-value")
-        sys_grid.attach(self.cpu_value, 2, 1, 1, 1)
-
-        # Memory
-        mem_icon = Gtk.Label(label="📊")
-        sys_grid.attach(mem_icon, 0, 2, 1, 1)
-        mem_lbl = Gtk.Label(label="内存")
-        mem_lbl.set_xalign(0)
-        sys_grid.attach(mem_lbl, 1, 2, 1, 1)
-        self.mem_value = Gtk.Label(label="0G / 0G")
-        self.mem_value.set_xalign(1)
-        self.mem_value.get_style_context().add_class("info-value")
-        sys_grid.attach(self.mem_value, 2, 2, 1, 1)
-
-        # LD_PRELOAD status
-        ld_icon = Gtk.Label(label="🔗")
-        sys_grid.attach(ld_icon, 0, 3, 1, 1)
-        ld_lbl = Gtk.Label(label="LD_PRELOAD")
-        ld_lbl.set_xalign(0)
-        sys_grid.attach(ld_lbl, 1, 3, 1, 1)
-        self.ld_value = Gtk.Label(label="正常")
-        self.ld_value.set_xalign(1)
-        self.ld_value.get_style_context().add_class("status-ok")
-        sys_grid.attach(self.ld_value, 2, 3, 1, 1)
-
-        # ── RIGHT: Process list ──
-        right_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        content.pack_start(right_panel, True, True, 0)
-
-        proc_frame = Gtk.Frame()
-        proc_frame.set_label("📋 进程列表")
-        proc_frame.get_label_widget().get_style_context().add_class("group-title")
-        right_panel.pack_start(proc_frame, True, True, 0)
-
-        proc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        proc_box.set_border_width(8)
-        proc_frame.add(proc_box)
-
-        # Filter
-        filter_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        proc_box.pack_start(filter_box, False, False, 0)
-        filter_lbl = Gtk.Label(label="过滤:")
-        filter_box.pack_start(filter_lbl, False, False, 0)
-        self.filter_entry = Gtk.SearchEntry()
-        self.filter_entry.set_placeholder_text("输入进程名过滤...")
-        self.filter_entry.connect("search-changed", self._on_filter_changed)
-        filter_box.pack_start(self.filter_entry, True, True, 0)
-
-        refresh_btn = Gtk.Button.new_from_icon_name(
-            "view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        refresh_btn.set_tooltip_text("刷新进程列表")
-        refresh_btn.connect("clicked", self._refresh_process_list)
-        filter_box.pack_start(refresh_btn, False, False, 0)
-
-        # Process treeview
-        scroll = Gtk.ScrolledWindow()
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        proc_box.pack_start(scroll, True, True, 0)
-
-        self.proc_store = Gtk.ListStore(int, str)  # PID, Name
-        self.proc_view = Gtk.TreeView(model=self.proc_store)
-        self.proc_view.set_enable_search(False)
-
-        # PID column
-        pid_col = Gtk.TreeViewColumn("PID")
-        pid_cell = Gtk.CellRendererText()
-        pid_col.pack_start(pid_cell, True)
-        pid_col.add_attribute(pid_cell, "text", 0)
-        pid_col.set_fixed_width(80)
-        self.proc_view.append_column(pid_col)
-
-        # Name column
-        name_col = Gtk.TreeViewColumn("进程名")
-        name_cell = Gtk.CellRendererText()
-        name_col.pack_start(name_cell, True)
-        name_col.add_attribute(name_cell, "text", 1)
-        self.proc_view.append_column(name_col)
-
-        # Double-click to run with speed mod
-        self.proc_view.connect("row-activated", self._on_process_activated)
-
-        scroll.add(self.proc_view)
-        self._refresh_process_list()
-
-        # ── Status bar ──
-        self.statusbar = Gtk.Statusbar()
-        self.statusbar.get_style_context().add_class("statusbar")
-        main_box.pack_end(self.statusbar, False, False, 0)
-        self.statusbar.push(0, "就绪 — 选择进程并设置速度")
-
-        # ── Tray icon ──
-        self._setup_tray()
-
-    def _setup_tray(self):
-        self.tray = Gtk.StatusIcon.new_from_icon_name("applications-games-symbolic")
-        self.tray.set_tooltip_text("OpenSpeedy")
-        self.tray.connect("activate", self._on_tray_activate)
-        self.tray.connect("popup-menu", self._on_tray_popup)
-        self.tray.set_visible(True)
-
-    def _on_tray_activate(self, tray):
-        if self.get_property("visible"):
-            self.hide()
+    def set_selected(self, selected):
+        self._selected = bool(selected)
+        sc = self.get_style_context()
+        lsc = self.label.get_style_context()
+        if self._selected:
+            sc.add_class("selected")
+            lsc.add_class("selected")
+            self.icon.update(color=self._palette["primary"])
         else:
-            self.show()
-            self.present()
+            sc.remove_class("selected")
+            lsc.remove_class("selected")
+            self.icon.update(color=self._palette["muted"])
 
-    def _on_tray_popup(self, tray, button, time):
+    def set_palette(self, palette):
+        self._palette = palette
+        self.set_selected(self._selected)
+
+
+class SpeedPanel(Gtk.Box):
+    def __init__(self, app):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.app = app
+        self.speed = 1.0
+        self.enabled = False
+        self._syncing = False
+        self._editing = False
+        self.get_style_context().add_class("card")
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_margin_start(14)
+        header.set_margin_end(14)
+        header.set_margin_top(12)
+        header.set_margin_bottom(2)
+        self.header_icon = IconView("speed", 18, app.palette["secondary"])
+        header.pack_start(self.header_icon, False, False, 0)
+        title = Gtk.Label(label="速度倍率")
+        title.get_style_context().add_class("card-title")
+        header.pack_start(title, False, False, 0)
+        header.pack_start(Gtk.Box(hexpand=True), True, True, 0)
+        self.badge = Gtk.Label(label="原速")
+        self.badge.get_style_context().add_class("speed-badge")
+        header.pack_end(self.badge, False, False, 0)
+        self.pack_start(header, False, False, 0)
+
+        self.value_stack = Gtk.Stack()
+        self.value_stack.set_halign(Gtk.Align.CENTER)
+        self.value_stack.set_margin_top(2)
+        self.value_stack.set_margin_bottom(0)
+
+        self.value_btn = Gtk.Button()
+        self.value_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.value_btn.set_can_focus(False)
+        self.value_btn.get_style_context().add_class("value-box")
+        self.value_btn.set_tooltip_text("点击编辑倍率")
+        self.value_label = Gtk.Label(label="1.000×")
+        self.value_label.get_style_context().add_class("value-text")
+        self.value_btn.add(self.value_label)
+        self.value_btn.connect("clicked", self._begin_edit)
+        self.value_stack.add_named(self.value_btn, "display")
+
+        entry_wrap = Gtk.Box()
+        entry_wrap.set_halign(Gtk.Align.CENTER)
+        self.entry = Gtk.Entry()
+        self.entry.set_width_chars(7)
+        self.entry.set_max_width_chars(7)
+        self.entry.set_alignment(0.5)
+        self.entry.get_style_context().add_class("value-entry")
+        self.entry.connect("activate", lambda *_: self._commit_edit())
+        self.entry.connect("focus-out-event", self._on_entry_focus_out)
+        self.entry.connect("key-press-event", self._on_entry_key)
+        entry_wrap.pack_start(self.entry, False, False, 0)
+        self.value_stack.add_named(entry_wrap, "edit")
+        self.pack_start(self.value_stack, False, False, 0)
+
+        self.scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, SLIDER_MIN, SLIDER_MAX, 0.01)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.scale.set_margin_start(22)
+        self.scale.set_margin_end(22)
+        self.scale.set_margin_top(2)
+        self.scale.get_style_context().add_class("speed-scale")
+        self.scale.connect("value-changed", self._on_scale_changed)
+        self.pack_start(self.scale, False, False, 0)
+
+        marker = Gtk.Button()
+        marker.set_relief(Gtk.ReliefStyle.NONE)
+        marker.set_can_focus(False)
+        marker.set_halign(Gtk.Align.CENTER)
+        marker.get_style_context().add_class("reset-marker")
+        marker.set_tooltip_text("恢复原速 1.000×")
+        marker_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        arrow = Gtk.Label(label="▲")
+        arrow.get_style_context().add_class("reset-arrow")
+        label = Gtk.Label(label="原速")
+        label.get_style_context().add_class("reset-label")
+        marker_box.pack_start(arrow, False, False, 0)
+        marker_box.pack_start(label, False, False, 0)
+        marker.add(marker_box)
+        marker.connect("clicked", lambda *_: self.app.apply_speed(1.0))
+        self.pack_start(marker, False, False, 0)
+        self._update_visuals(1.0, False)
+        self._syncing = True
+        self.scale.set_value(0.0)
+        self._syncing = False
+
+    def _on_scale_changed(self, scale):
+        if self._syncing:
+            return
+        value = scale.get_value()
+        speed = 10.0 ** value
+        speed = min(max(speed, MIN_MULTIPLIER), MAX_MULTIPLIER)
+        self.speed = speed
+        self.app.apply_speed(speed, from_slider=True)
+
+    def display_speed(self, speed, enabled, set_scale=True):
+        self._syncing = True
+        self.speed = min(max(float(speed), MIN_MULTIPLIER), MAX_MULTIPLIER)
+        self.enabled = bool(enabled)
+        if set_scale:
+            logv = math.log10(self.speed)
+            logv = max(SLIDER_MIN, min(SLIDER_MAX, logv))
+            self.scale.set_value(logv)
+        self._syncing = False
+        self._update_visuals(self.speed, self.enabled)
+
+    def _update_visuals(self, speed, enabled):
+        self.value_label.set_text(f"{speed:.3f}×")
+        if speed > 1.01:
+            cat = "fast"
+            badge_text = "FAST"
+        elif speed < 0.99:
+            cat = "slow"
+            badge_text = "SLOW"
+        else:
+            cat = "normal"
+            badge_text = "原速"
+        badge_cat = cat
+        box_cat = cat
+        scale_cat = cat
+        if not enabled and abs(speed - 1.0) > 1e-9:
+            badge_text = "已暂停"
+            badge_cat = "paused"
+            box_cat = "paused"
+            scale_cat = "normal"
+        self.badge.set_text(badge_text)
+        for widget in (self.badge, self.value_btn, self.scale):
+            sc = widget.get_style_context()
+            for cls in ("fast", "slow", "normal", "paused"):
+                sc.remove_class(cls)
+        self.badge.get_style_context().add_class(badge_cat)
+        self.value_btn.get_style_context().add_class(box_cat)
+        self.scale.get_style_context().add_class(scale_cat)
+
+    def _begin_edit(self, *_args):
+        if self._editing:
+            return
+        self._editing = True
+        self.entry.set_text(f"{self.speed:.3f}")
+        self.value_stack.set_visible_child_name("edit")
+        self.entry.grab_focus()
+        self.entry.select_region(0, -1)
+
+    def _commit_edit(self):
+        if not self._editing:
+            return
+        self._editing = False
+        text = self.entry.get_text().strip().replace("×", "").replace("x", "")
+        self.value_stack.set_visible_child_name("display")
+        try:
+            value = float(text)
+        except ValueError:
+            self.app.toast("无效的倍率")
+            return
+        if not math.isfinite(value) or value < MIN_MULTIPLIER or value > MAX_MULTIPLIER:
+            self.app.toast(f"倍率范围 {MIN_MULTIPLIER:g}× ~ {MAX_MULTIPLIER:g}×")
+            return
+        self.app.apply_speed(value)
+
+    def _cancel_edit(self):
+        if not self._editing:
+            return
+        self._editing = False
+        self.value_stack.set_visible_child_name("display")
+
+    def _on_entry_focus_out(self, _widget, _event):
+        self._commit_edit()
+        return False
+
+    def _on_entry_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self._cancel_edit()
+            return True
+        return False
+
+    def set_palette(self, palette):
+        self.header_icon.update(color=palette["secondary"])
+
+
+class ProcessRow:
+    def __init__(self, page):
+        self.page = page
+        self.pid = None
+        self.preloaded = False
+
+        self.widget = Gtk.ListBoxRow()
+        self.widget.set_can_focus(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        box.get_style_context().add_class("proc-row")
+        box.set_size_request(-1, 54)
+
+        self.pid_label = Gtk.Label(label="")
+        self.pid_label.set_size_request(COL_PID, -1)
+        self.pid_label.set_xalign(0)
+        self.pid_label.set_margin_start(16)
+        self.pid_label.set_valign(Gtk.Align.CENTER)
+        self.pid_label.get_style_context().add_class("proc-pid")
+        box.pack_start(self.pid_label, False, False, 0)
+
+        self.name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.name_box.set_hexpand(True)
+        self.name_box.set_valign(Gtk.Align.CENTER)
+        self.icon = Gtk.Label(label="")
+        self.icon.set_size_request(28, 28)
+        self.icon.set_halign(Gtk.Align.CENTER)
+        self.icon.set_valign(Gtk.Align.CENTER)
+        self.icon.get_style_context().add_class("proc-icon")
+        self.text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.text_box.set_valign(Gtk.Align.CENTER)
+        self.text_box.set_hexpand(True)
+        self.name_label = Gtk.Label(label="")
+        self.name_label.set_xalign(0)
+        self.name_label.set_ellipsize(3)
+        self.name_label.get_style_context().add_class("proc-name")
+        self.sub_label = Gtk.Label(label="")
+        self.sub_label.set_xalign(0)
+        self.sub_label.set_ellipsize(3)
+        self.sub_label.get_style_context().add_class("proc-sub")
+        self.text_box.pack_start(self.name_label, False, False, 0)
+        self.text_box.pack_start(self.sub_label, False, False, 0)
+        self.name_box.pack_start(self.icon, False, False, 0)
+        self.name_box.pack_start(self.text_box, True, True, 0)
+        box.pack_start(self.name_box, True, True, 0)
+
+        self.arch_box = Gtk.Box()
+        self.arch_box.set_size_request(COL_ARCH, -1)
+        self.arch_box.set_valign(Gtk.Align.CENTER)
+        self.arch_label = Gtk.Label(label="")
+        self.arch_label.set_halign(Gtk.Align.START)
+        self.arch_label.get_style_context().add_class("arch-badge")
+        self.arch_box.pack_start(self.arch_label, False, False, 0)
+        box.pack_start(self.arch_box, False, False, 0)
+
+        self.mem_label = Gtk.Label(label="")
+        self.mem_label.set_size_request(COL_MEM, -1)
+        self.mem_label.set_xalign(0)
+        self.mem_label.set_valign(Gtk.Align.CENTER)
+        self.mem_label.get_style_context().add_class("proc-mem")
+        box.pack_start(self.mem_label, False, False, 0)
+
+        self.toggle_box = Gtk.Box()
+        self.toggle_box.set_size_request(COL_TOGGLE, -1)
+        self.toggle_box.set_valign(Gtk.Align.CENTER)
+        self.toggle_box.set_halign(Gtk.Align.START)
+        self.toggle_box.set_margin_start(4)
+        self.switch = ToggleSwitch(False, self._on_switch)
+        self.toggle_box.pack_start(self.switch, False, False, 0)
+        box.pack_start(self.toggle_box, False, False, 0)
+
+        self.widget.add(box)
+        self.widget.show_all()
+        self.arch_box.hide()
+
+    def _on_switch(self, active):
+        if self.pid is None:
+            return False
+        return self.page.on_row_toggle(self, active)
+
+    def update(self, proc, active):
+        self.pid = proc["pid"]
+        self.preloaded = bool(proc["preloaded"])
+        self.pid_label.set_text(str(proc["pid"]))
+        name = proc["name"]
+        initial = next((c.upper() for c in name if c.isalnum()), "?")
+        self.icon.set_text(initial)
+        isc = self.icon.get_style_context()
+        for i in range(PASTEL_COUNT):
+            isc.remove_class(f"color{i}")
+        isc.add_class(f"color{proc['color']}")
+        self.name_label.set_text(name)
+        self.sub_label.set_text(proc["subtitle"])
+        self.sub_label.set_tooltip_text(proc["subtitle"] or None)
+        self.arch_label.set_text(proc["arch"])
+        if proc["arch"]:
+            self.arch_box.show()
+        else:
+            self.arch_box.hide()
+        self.mem_label.set_text(proc["memory"])
+        self.switch.set_active_silent(active)
+
+
+class ProcessPage(Gtk.Box):
+    def __init__(self, app):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.app = app
+        self.get_style_context().add_class("card")
+        self.set_vexpand(True)
+        self._all = []
+        self._by_pid = {}
+        self._rows = {}
+        self._visible_order = []
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_margin_start(14)
+        header.set_margin_end(14)
+        header.set_margin_top(10)
+        header.set_margin_bottom(6)
+        self.header_icon = IconView("chip", 16, app.palette["primary"])
+        header.pack_start(self.header_icon, False, False, 0)
+        title = Gtk.Label(label="系统进程")
+        title.get_style_context().add_class("card-title")
+        header.pack_start(title, False, False, 0)
+        self.count_label = Gtk.Label(label="0 / 0")
+        self.count_label.get_style_context().add_class("count-label")
+        header.pack_start(self.count_label, False, False, 0)
+        self.pack_start(header, False, False, 0)
+
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("搜索进程名、PID…")
+        self.search.set_margin_start(14)
+        self.search.set_margin_end(14)
+        self.search.set_margin_bottom(8)
+        self.search.get_style_context().add_class("search-entry")
+        self.search.connect("changed", self._on_search_changed)
+        self.pack_start(self.search, False, False, 0)
+
+        table_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        table_header.get_style_context().add_class("table-header")
+        table_header.set_size_request(-1, 36)
+        h_pid = Gtk.Label(label="PID")
+        h_pid.set_size_request(COL_PID, -1)
+        h_pid.set_xalign(0)
+        h_pid.set_margin_start(16)
+        table_header.pack_start(h_pid, False, False, 0)
+        h_name = Gtk.Label(label="进程名称")
+        h_name.set_xalign(0)
+        h_name.set_hexpand(True)
+        table_header.pack_start(h_name, True, True, 0)
+        h_arch = Gtk.Label(label="架构")
+        h_arch.set_size_request(COL_ARCH, -1)
+        h_arch.set_xalign(0)
+        table_header.pack_start(h_arch, False, False, 0)
+        h_mem = Gtk.Label(label="内存")
+        h_mem.set_size_request(COL_MEM, -1)
+        h_mem.set_xalign(0)
+        table_header.pack_start(h_mem, False, False, 0)
+        h_toggle = Gtk.Label(label="加速")
+        h_toggle.set_size_request(COL_TOGGLE, -1)
+        h_toggle.set_xalign(0)
+        h_toggle.set_margin_start(4)
+        table_header.pack_start(h_toggle, False, False, 0)
+        self.pack_start(table_header, False, False, 0)
+
+        self.view_stack = Gtk.Stack()
+        self.view_stack.set_vexpand(True)
+        self.scrolled = Gtk.ScrolledWindow()
+        self.scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        self.scrolled.set_vexpand(True)
+        self.listbox = Gtk.ListBox()
+        self.listbox.get_style_context().add_class("proc-list")
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_activate_on_single_click(False)
+        self.scrolled.add(self.listbox)
+        self.view_stack.add_named(self.scrolled, "list")
+        self.empty_label = Gtk.Label(label="无匹配进程")
+        self.empty_label.get_style_context().add_class("empty-label")
+        self.empty_label.set_valign(Gtk.Align.CENTER)
+        self.empty_label.set_halign(Gtk.Align.CENTER)
+        self.view_stack.add_named(self.empty_label, "empty")
+        self.pack_start(self.view_stack, True, True, 0)
+
+    def set_processes(self, processes):
+        self._all = processes
+        self._by_pid = {p["pid"]: p for p in processes}
+        alive = set(self._by_pid.keys())
+        for pid in list(self._rows.keys()):
+            if pid not in alive:
+                row = self._rows.pop(pid)
+                parent = row.widget.get_parent()
+                if parent is not None:
+                    self.listbox.remove(row.widget)
+        self._rebuild_view()
+
+    def _filtered(self):
+        query = self.search.get_text().strip().lower()
+        result = []
+        for proc in self._all:
+            if query and query not in proc["search"]:
+                continue
+            result.append(proc)
+        result.sort(key=lambda p: (p["name"].lower(), p["pid"]))
+        return result
+
+    def _rebuild_view(self):
+        visible = self._filtered()
+        total = len(self._all)
+        self.count_label.set_text(f"{len(visible)} / {total}")
+        pids = [p["pid"] for p in visible]
+        order_changed = pids != self._visible_order
+        self._visible_order = pids
+
+        if order_changed:
+            for child in list(self.listbox.get_children()):
+                self.listbox.remove(child)
+            for proc in visible:
+                row = self._rows.get(proc["pid"])
+                if row is None:
+                    row = ProcessRow(self)
+                    self._rows[proc["pid"]] = row
+                row.update(proc, self._active_for(proc))
+                self.listbox.add(row.widget)
+        else:
+            for proc in visible:
+                row = self._rows.get(proc["pid"])
+                if row is not None:
+                    row.update(proc, self._active_for(proc))
+        if visible:
+            self.view_stack.set_visible_child_name("list")
+        else:
+            self.view_stack.set_visible_child_name("empty")
+
+    def _active_for(self, proc):
+        return bool(self.app.speed_enabled and proc.get("preloaded"))
+
+    def update_active_flags(self):
+        for pid in self._visible_order:
+            proc = self._by_pid.get(pid)
+            row = self._rows.get(pid)
+            if proc is not None and row is not None:
+                row.switch.set_active_silent(self._active_for(proc))
+
+    def _on_search_changed(self, *_args):
+        self._rebuild_view()
+
+    def on_row_toggle(self, row, active):
+        proc = self._by_pid.get(row.pid)
+        if proc is None:
+            return False
+        if not proc.get("preloaded"):
+            self.app.show_launch_dialog(proc)
+            return False
+        if active:
+            mult = self.app.speed_panel.speed
+            if abs(mult - 1.0) < 1e-9:
+                self.app.toast("请先将速度倍率调至非 1× 再开启加速")
+                return False
+            ok = self.app.apply_speed(mult)
+            if ok:
+                self.app.toast(f"已启用加速 · {mult:.3f}×")
+            return bool(ok)
+        ok = disable_speed()
+        if not ok:
+            self.app.toast("无法写入共享内存")
+            return False
+        self.app.speed_enabled = False
+        self.app.speed_panel.display_speed(
+            self.app.speed_panel.speed, False, set_scale=False)
+        self.update_active_flags()
+        self.app.toast("已暂停加速")
+        return True
+
+    def set_palette(self, palette):
+        self.header_icon.update(color=palette["primary"])
+        for row in self._rows.values():
+            row.switch.queue_draw()
+        self.queue_draw()
+
+
+class SettingsPage(Gtk.Box):
+    def __init__(self, app):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.app = app
+        self.set_margin_start(12)
+        self.set_margin_end(12)
+        self.set_margin_top(12)
+        self.set_margin_bottom(12)
+
+        card, body = app.make_card("gear", "通用设置")
+        self._add_setting_row(
+            body, "开机自启动", "登录系统后自动启动 OpenSpeedy Linux 图形界面",
+            app.settings["autostart"], self._on_autostart)
+        self._add_separator(body)
+        self._add_setting_row(
+            body, "静默启动",
+            "开机自启动时不显示主窗口，仅在系统托盘中运行",
+            app.settings["silent_autostart"], self._on_silent)
+        self._add_separator(body)
+        self._add_setting_row(
+            body, "关闭窗口时隐藏到托盘", "点击关闭按钮时最小化到系统托盘而非退出",
+            app.settings["hide_to_tray"], self._on_hide_to_tray)
+        self._add_separator(body)
+        self._add_setting_row(
+            body, "显示系统进程", "在进程列表中显示 root 拥有的系统进程",
+            app.settings["show_system"], self._on_show_system)
+        self.pack_start(card, False, False, 0)
+
+        note_card, note_body = app.make_card("info", "Linux 版说明")
+        note = Gtk.Label()
+        note.set_markup(
+            "Linux 版通过 <b>LD_PRELOAD</b> 预加载 <tt>libopenspeedy.so</tt> 实现变速，"
+            "无法注入已经运行的进程。\n\n"
+            "• 先设置速度倍率，再用 <tt>speedctl run &lt;程序&gt;</tt> 或 "
+            "<tt>openspeedy &lt;倍率&gt; &lt;程序&gt;</tt> 启动目标程序。\n"
+            "• 进程列表中已预加载的进程，可直接用右侧开关启用或暂停加速。\n"
+            "• 未预加载的进程会提示对应的启动命令。")
+        note.set_xalign(0)
+        note.set_line_wrap(True)
+        note.set_max_width_chars(80)
+        note.set_margin_start(14)
+        note.set_margin_end(14)
+        note.set_margin_top(0)
+        note.set_margin_bottom(14)
+        note.get_style_context().add_class("note-text")
+        note_body.pack_start(note, False, False, 0)
+        self.pack_start(note_card, False, False, 0)
+
+    def _add_separator(self, body):
+        sep = Gtk.Box()
+        sep.get_style_context().add_class("sep")
+        sep.set_margin_start(14)
+        sep.set_margin_end(14)
+        body.pack_start(sep, False, False, 0)
+
+    def _add_setting_row(self, body, title, subtitle, active, callback):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        row.set_margin_start(14)
+        row.set_margin_end(14)
+        row.set_margin_top(8)
+        row.set_margin_bottom(8)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        left.set_hexpand(True)
+        left.set_valign(Gtk.Align.CENTER)
+        t = Gtk.Label(label=title)
+        t.set_xalign(0)
+        t.get_style_context().add_class("setting-title")
+        left.pack_start(t, False, False, 0)
+        if subtitle:
+            s = Gtk.Label(label=subtitle)
+            s.set_xalign(0)
+            s.set_line_wrap(True)
+            s.set_max_width_chars(70)
+            s.get_style_context().add_class("setting-sub")
+            left.pack_start(s, False, False, 0)
+        row.pack_start(left, True, True, 0)
+        sw = ToggleSwitch(active, callback)
+        row.pack_end(sw, False, False, 0)
+        body.pack_start(row, False, False, 0)
+
+    def _on_autostart(self, active):
+        return self.app.set_autostart(active)
+
+    def _on_silent(self, active):
+        return self.app.set_silent_autostart(active)
+
+    def _on_hide_to_tray(self, active):
+        self.app.settings["hide_to_tray"] = bool(active)
+        save_settings(self.app.settings)
+        return True
+
+    def _on_show_system(self, active):
+        self.app.settings["show_system"] = bool(active)
+        save_settings(self.app.settings)
+        GLib.timeout_add(30, self.app.refresh_processes)
+        return True
+
+
+class AboutPage(Gtk.Box):
+    def __init__(self, app):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.app = app
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_vexpand(True)
+        self.pack_start(scrolled, True, True, 0)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_valign(Gtk.Align.START)
+        outer.set_margin_top(42)
+        outer.set_margin_bottom(24)
+        outer.set_size_request(400, -1)
+        scrolled.add(outer)
+
+        logo = Gtk.Box()
+        logo.set_halign(Gtk.Align.CENTER)
+        logo.set_valign(Gtk.Align.CENTER)
+        logo.set_size_request(72, 72)
+        logo.get_style_context().add_class("about-logo")
+        logo_icon = IconView("speed", 40, "#FFFFFF")
+        logo_icon.set_halign(Gtk.Align.CENTER)
+        logo_icon.set_valign(Gtk.Align.CENTER)
+        logo.add(logo_icon)
+        outer.pack_start(logo, False, False, 0)
+
+        title = Gtk.Label(label="OpenSpeedy")
+        title.get_style_context().add_class("about-title")
+        title.set_margin_top(8)
+        outer.pack_start(title, False, False, 0)
+        desc = Gtk.Label(label="开源游戏变速控制器 · Linux 版")
+        desc.get_style_context().add_class("about-desc")
+        desc.set_margin_top(4)
+        desc.set_margin_bottom(18)
+        outer.pack_start(desc, False, False, 0)
+
+        card, body = app.make_card("info", "软件信息")
+        rows = [
+            ("作者", "Game1024（原版）/ Sunrise-Valley（Linux）"),
+            ("协议", "GPL v3"),
+            ("版本", APP_VERSION),
+            ("应用 ID", APP_ID),
+            ("系统", app.os_display),
+        ]
+        for i, (key, value) in enumerate(rows):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.set_margin_start(14)
+            row.set_margin_end(14)
+            row.set_margin_top(8)
+            row.set_margin_bottom(8)
+            k = Gtk.Label(label=key)
+            k.set_xalign(0)
+            k.get_style_context().add_class("about-key")
+            v = Gtk.Label(label=value)
+            v.set_xalign(1)
+            v.set_hexpand(True)
+            v.set_ellipsize(3)
+            v.set_tooltip_text(value)
+            v.get_style_context().add_class("about-val")
+            row.pack_start(k, False, False, 0)
+            row.pack_end(v, True, True, 0)
+            body.pack_start(row, False, False, 0)
+            if i < len(rows) - 1:
+                sep = Gtk.Box()
+                sep.get_style_context().add_class("sep")
+                sep.set_margin_start(14)
+                sep.set_margin_end(14)
+                body.pack_start(sep, False, False, 0)
+        pad = Gtk.Box()
+        pad.set_size_request(-1, 8)
+        body.pack_start(pad, False, False, 0)
+        outer.pack_start(card, False, False, 0)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        buttons.set_halign(Gtk.Align.CENTER)
+        buttons.set_margin_top(16)
+        copy_btn = Gtk.Button(label="复制软件信息")
+        copy_btn.set_relief(Gtk.ReliefStyle.NONE)
+        copy_btn.set_can_focus(False)
+        copy_btn.get_style_context().add_class("primary-btn")
+        copy_btn.connect("clicked", self._copy_info)
+        buttons.pack_start(copy_btn, False, False, 0)
+        gh_btn = Gtk.Button(label="Linux 项目主页")
+        gh_btn.set_relief(Gtk.ReliefStyle.NONE)
+        gh_btn.set_can_focus(False)
+        gh_btn.get_style_context().add_class("outline-btn")
+        gh_btn.connect("clicked", lambda *_: app.open_uri(
+            "https://github.com/Sunrise-Valley/openSpeedyWithLinux"))
+        buttons.pack_start(gh_btn, False, False, 0)
+        orig_btn = Gtk.Button(label="原版 OpenSpeedy")
+        orig_btn.set_relief(Gtk.ReliefStyle.NONE)
+        orig_btn.set_can_focus(False)
+        orig_btn.get_style_context().add_class("outline-btn")
+        orig_btn.connect("clicked", lambda *_: app.open_uri(
+            "https://github.com/game1024/OpenSpeedy"))
+        buttons.pack_start(orig_btn, False, False, 0)
+        outer.pack_start(buttons, False, False, 0)
+
+    def _copy_info(self, *_args):
+        info = (
+            f"{APP_NAME} {APP_VERSION}\n"
+            f"App ID: {APP_ID}\n"
+            f"Platform: Linux {platform.machine()} {platform.release()}\n"
+            f"OS: {self.app.os_display}\n"
+        )
+        self.app.copy_text(info)
+        self.app.toast("已复制软件信息")
+
+
+class TitleBar(Gtk.EventBox):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.set_visible_window(False)
+        self.get_style_context().add_class("titlebar")
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        box.set_size_request(-1, 48)
+        self.add(box)
+
+        self.os_icon = app.make_icon("chip", 18, "primary")
+        self.os_icon.set_margin_start(12)
+        box.pack_start(self.os_icon, False, False, 0)
+        os_label = Gtk.Label(label=app.os_display)
+        os_label.get_style_context().add_class("os-label")
+        os_label.set_margin_start(8)
+        os_label.set_ellipsize(3)
+        os_label.set_max_width_chars(44)
+        os_label.set_tooltip_text(app.os_display)
+        box.pack_start(os_label, False, False, 0)
+        box.pack_start(Gtk.Box(hexpand=True), True, True, 0)
+
+        self.cpu_stat = RingStat("CPU", app.palette)
+        self.ram_stat = RingStat("RAM", app.palette)
+        box.pack_start(self.cpu_stat, False, False, 0)
+        box.pack_start(self.ram_stat, False, False, 0)
+
+        lib_ok = find_library() is not None
+        lib32_ok = any(os.access(p, os.R_OK) for p in (
+            "/usr/lib32/libopenspeedy.so",
+            "/usr/local/lib32/libopenspeedy.so",
+            os.path.join(os.path.dirname(self_path()), "libopenspeedy32.so"),
+        ))
+        self.pill64 = make_pill(
+            app, "Bridge64", lib_ok,
+            "libopenspeedy.so 已就绪（64 位预加载库）" if lib_ok
+            else "未找到 libopenspeedy.so，请先运行 make")
+        self.pill32 = make_pill(
+            app, "Bridge32", lib32_ok,
+            "32 位预加载库已就绪" if lib32_ok
+            else "未提供 32 位预加载库（仅构建了 64 位版本）")
+        self.pill64.set_margin_start(10)
+        self.pill32.set_margin_start(6)
+        box.pack_start(self.pill64, False, False, 0)
+        box.pack_start(self.pill32, False, False, 0)
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        controls.set_margin_start(8)
+        btn_min = self._win_button("−", app.minimize_window, "win-btn")
+        btn_max = self._win_button("□", app.toggle_maximize, "win-btn")
+        btn_close = self._win_button("✕", app.close_window, "win-close")
+        controls.pack_start(btn_min, False, False, 0)
+        controls.pack_start(btn_max, False, False, 0)
+        controls.pack_start(btn_close, False, False, 0)
+        box.pack_end(controls, False, False, 0)
+
+        self.connect("button-press-event", self._on_button_press)
+
+    def _win_button(self, label, callback, css_class):
+        btn = Gtk.Button(label=label)
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.set_can_focus(False)
+        btn.get_style_context().add_class(css_class)
+        btn.connect("clicked", lambda *_: callback())
+        return btn
+
+    def _on_button_press(self, _widget, event):
+        if event.button != 1:
+            return False
+        if event.type == Gdk.EventType._2BUTTON_PRESS:
+            self.app.toggle_maximize()
+            return True
+        self.app.window.begin_move_drag(
+            event.button, int(event.x_root), int(event.y_root), event.time)
+        return True
+
+    def set_palette(self, palette):
+        self.cpu_stat.set_palette(palette)
+        self.ram_stat.set_palette(palette)
+
+
+CSS_TEMPLATE = Template("""
+* {
+    font-family: "Inter", "Segoe UI", "Cantarell", "Noto Sans CJK SC", "Noto Sans CJK TC", sans-serif;
+}
+window { background-color: $bg; }
+.app-root { background-color: $bg; }
+
+.titlebar { background-color: $paper; border-bottom: 1px solid $divider; }
+.os-label { color: $muted; font-size: 12px; font-weight: 500; }
+.ring-val { font-size: 11px; font-weight: 700; color: $text; }
+.ring-unit { font-size: 9px; color: $muted; }
+.stat-box { margin-left: 10px; margin-right: 6px; }
+button.win-btn, button.win-close {
+    background-image: none; background-color: transparent; border: none;
+    border-radius: 0; box-shadow: none; min-width: 46px; min-height: 46px;
+    padding: 0; color: $muted; font-size: 14px;
+}
+button.win-btn:hover { background-color: $hover; }
+button.win-close:hover { background-color: #C42B1C; color: #FFFFFF; }
+
+.pill { border-radius: 12px; padding: 3px 10px 3px 6px; min-height: 18px; }
+.pill label { color: #FFFFFF; font-size: 10px; font-weight: 700; }
+.pill.ok { background-color: $success; }
+.pill.off { background-color: $pill_off; }
+
+.sidebar { background-color: $paper; border-right: 1px solid $divider; min-width: 90px; }
+button.nav-btn {
+    background-image: none; background-color: transparent; border: none;
+    border-right: 3px solid transparent; border-radius: 0; box-shadow: none;
+    padding: 12px 0 10px 0; min-height: 0;
+}
+button.nav-btn:hover { background-color: $hover; }
+button.nav-btn.selected { border-right-color: $primary; background-color: $nav_selected_bg; }
+.nav-label { font-size: 11px; color: $muted; }
+.nav-label.selected { color: $primary; font-weight: 700; }
+.theme-row { margin-bottom: 12px; }
+
+.card { background-color: $paper; border: 1px solid $divider; border-radius: 6px; }
+.card-title { font-size: 13px; font-weight: 700; color: $text; }
+.count-label { font-size: 11px; color: $muted; }
+
+.speed-badge { font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 4px; }
+.speed-badge.fast { color: $secondary; background-color: $fast_bg; }
+.speed-badge.slow { color: $warning; background-color: $slow_bg; }
+.speed-badge.normal { color: $primary; background-color: $normal_bg; }
+.speed-badge.paused { color: $muted; background-color: $hover; }
+
+button.value-box {
+    background-image: none; border: none; box-shadow: none; border-radius: 10px;
+    padding: 4px 26px; min-height: 0;
+}
+button.value-box.fast { background-color: $fast_bg; }
+button.value-box.slow { background-color: $slow_bg; }
+button.value-box.normal { background-color: $normal_bg; }
+button.value-box.paused { background-color: $hover; }
+button.value-box.fast label { color: $secondary; }
+button.value-box.slow label { color: $warning; }
+button.value-box.normal label { color: $primary; }
+button.value-box.paused label { color: $muted; }
+.value-text { font-size: 40px; font-weight: 800; }
+entry.value-entry {
+    font-size: 34px; font-weight: 800; min-width: 170px; padding: 2px 10px;
+    background-color: $paper; color: $text; border: 2px solid $primary;
+    border-radius: 10px;
+}
+
+scale.speed-scale { padding: 0; }
+scale.speed-scale trough {
+    min-height: 4px; background-color: $track; border: none; border-radius: 2px;
+}
+scale.speed-scale highlight {
+    min-height: 4px; border-radius: 2px; background-color: $primary;
+}
+scale.speed-scale slider {
+    min-width: 16px; min-height: 16px; margin: -7px; border-radius: 999px;
+    background-image: none; background-color: $primary; border: none; box-shadow: none;
+}
+scale.speed-scale.fast highlight, scale.speed-scale.fast slider { background-color: $secondary; }
+scale.speed-scale.slow highlight, scale.speed-scale.slow slider { background-color: $warning; }
+
+button.reset-marker {
+    background-image: none; background-color: transparent; border: none;
+    box-shadow: none; padding: 0 12px; min-height: 0;
+}
+.reset-arrow { font-size: 9px; color: $disabled; }
+.reset-label { font-size: 10px; color: $disabled; }
+button.reset-marker:hover label { color: $primary; }
+
+.search-entry {
+    background-color: $search_bg; color: $text; border: 1px solid $search_border;
+    border-radius: 4px; padding: 9px 10px; min-height: 24px; font-size: 13px;
+}
+.search-entry:focus { border-color: $primary; }
+scrolledwindow, viewport { background-color: $paper; }
+.table-header { border-bottom: 1px solid $divider; }
+.table-header label { font-size: 12px; font-weight: 600; color: $text; }
+
+list.proc-list { background-color: $paper; }
+list.proc-list row {
+    background-color: $paper; padding: 0; border-bottom: 1px solid $divider_soft;
+}
+list.proc-list row:hover { background-color: $hover; }
+list.proc-list row:selected { background-color: $selected; }
+.proc-pid { font-size: 12px; color: $text; }
+.proc-name { font-size: 13px; font-weight: 600; color: $text; }
+.proc-sub { font-size: 11px; color: $muted; }
+.proc-mem { font-size: 12px; color: $text; }
+.proc-icon { border-radius: 6px; color: #FFFFFF; font-size: 13px; font-weight: 700; }
+.proc-icon.color0 { background-color: #5C6BC0; }
+.proc-icon.color1 { background-color: #00838F; }
+.proc-icon.color2 { background-color: #EF6C00; }
+.proc-icon.color3 { background-color: #7B1FA2; }
+.proc-icon.color4 { background-color: #2E7D32; }
+.proc-icon.color5 { background-color: #C2185B; }
+.proc-icon.color6 { background-color: #455A64; }
+.proc-icon.color7 { background-color: #00897B; }
+.arch-badge {
+    background-color: $arch_bg; color: $secondary; font-size: 10px;
+    font-weight: 700; padding: 2px 6px; border-radius: 4px;
+}
+.empty-label { font-size: 13px; color: $muted; }
+
+switch.toggle {
+    background-image: none; background-color: $toggle_off; border: none;
+    border-radius: 999px; min-width: 36px; min-height: 18px; padding: 0;
+    box-shadow: none;
+}
+switch.toggle:checked { background-color: $primary; }
+switch.toggle slider {
+    min-width: 14px; min-height: 14px; border-radius: 999px;
+    background-image: none; background-color: #FFFFFF; border: none;
+    box-shadow: none; margin: 2px;
+}
+
+.setting-title { font-size: 13px; font-weight: 600; color: $text; }
+.setting-sub { font-size: 11px; color: $muted; }
+.sep { min-height: 1px; background-color: $divider_soft; }
+.note-text { font-size: 12px; color: $muted; }
+.code-label {
+    font-family: "DejaVu Sans Mono", monospace; font-size: 11px;
+    background-color: $hover; color: $text; padding: 8px 10px; border-radius: 4px;
+}
+button.primary-btn {
+    background-image: none; background-color: $primary; color: #FFFFFF;
+    border: none; border-radius: 4px; padding: 7px 16px; box-shadow: none;
+    font-size: 12px; font-weight: 600;
+}
+button.primary-btn:hover { background-color: $primary_hover; }
+button.outline-btn {
+    background-image: none; background-color: transparent; color: $primary;
+    border: 1px solid $primary; border-radius: 4px; padding: 6px 14px;
+    box-shadow: none; font-size: 12px; font-weight: 600;
+}
+button.outline-btn:hover { background-color: $normal_bg; }
+.about-logo { background-color: $secondary; border-radius: 18px; }
+.about-title { font-size: 30px; font-weight: 800; font-style: italic; color: #FF6F00; }
+.about-desc { font-size: 12px; color: $muted; }
+.about-key { font-size: 12px; color: $muted; font-weight: 600; }
+.about-val { font-size: 12px; color: $text; }
+.info-heading { font-size: 15px; font-weight: 700; color: $text; }
+.info-body { font-size: 12px; color: $muted; }
+.toast {
+    background-color: rgba(30,34,42,0.94); color: #FFFFFF; border-radius: 6px;
+    padding: 8px 16px; font-size: 12px;
+}
+""")
+
+
+def build_css(palette):
+    return CSS_TEMPLATE.substitute(palette)
+
+
+# ── Main application window ───────────────────────────────────────
+
+class OpenSpeedyApp:
+    def __init__(self, hidden=False):
+        init_app_identity()
+        self.settings = load_settings()
+        self.palette = DARK if self.settings.get("theme") == "dark" else LIGHT
+        self.dark = self.settings.get("theme") == "dark"
+        self.sampler = SystemSampler()
+        self.os_display = self.sampler.os_display
+        self.scanner = ProcessScanner()
+        self.speed_enabled = False
+        self._scanning = False
+        self._scan_pending = False
+        self._quitting = False
+        self._themed_icons = []
+        self._toast_timer = None
+
+        self.css_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.css_provider.load_from_data(build_css(self.palette).encode("utf-8"))
+        try:
+            Gtk.Settings.get_default().set_property(
+                "gtk-application-prefer-dark-theme", self.dark)
+        except Exception:
+            pass
+
+        self.window = Gtk.Window(title=APP_NAME)
+        logo = make_app_logo_pixbuf(64)
+        if logo is not None:
+            self.window.set_icon(logo)
+        self.window.set_decorated(False)
+        self.window.set_default_size(1180, 780)
+        self.window.set_size_request(900, 600)
+        self.window.connect("delete-event", self._on_delete_event)
+        self.window.connect("button-press-event", self._on_window_button_press)
+
+        self.overlay = Gtk.Overlay()
+        self.window.add(self.overlay)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.get_style_context().add_class("app-root")
+        self.overlay.add(root)
+
+        self.titlebar = TitleBar(self)
+        root.pack_start(self.titlebar, False, False, 0)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        body.set_vexpand(True)
+        root.pack_start(body, True, True, 0)
+
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        sidebar.get_style_context().add_class("sidebar")
+        sidebar.set_size_request(92, -1)
+        self.nav_buttons = {}
+        nav_specs = [
+            ("speed", "变速", "speed"),
+            ("settings", "设置", "gear"),
+            ("about", "关于", "info"),
+        ]
+        for key, label, icon_name in nav_specs:
+            btn = NavButton(label, icon_name, self.palette,
+                            lambda k=key: self.navigate(k))
+            btn.set_margin_top(8 if key == "speed" else 0)
+            sidebar.pack_start(btn, False, False, 0)
+            self.nav_buttons[key] = btn
+        sidebar.pack_start(Gtk.Box(vexpand=True), True, True, 0)
+
+        theme_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        theme_row.set_halign(Gtk.Align.CENTER)
+        theme_row.set_valign(Gtk.Align.END)
+        theme_row.get_style_context().add_class("theme-row")
+        theme_row.set_margin_bottom(10)
+        self.theme_icon = IconView("moon" if self.dark else "sun", 15,
+                                   self.palette["muted"])
+        theme_row.pack_start(self.theme_icon, False, False, 0)
+        self.theme_switch = ToggleSwitch(self.dark, self._on_theme_toggled)
+        theme_row.pack_start(self.theme_switch, False, False, 0)
+        sidebar.pack_start(theme_row, False, False, 0)
+        body.pack_start(sidebar, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
+        body.pack_start(self.stack, True, True, 0)
+
+        speed_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        speed_page.set_margin_start(12)
+        speed_page.set_margin_end(12)
+        speed_page.set_margin_top(12)
+        speed_page.set_margin_bottom(12)
+        self.speed_panel = SpeedPanel(self)
+        speed_page.pack_start(self.speed_panel, False, False, 0)
+        self.process_page = ProcessPage(self)
+        speed_page.pack_start(self.process_page, True, True, 0)
+        self.stack.add_named(speed_page, "speed")
+
+        self.settings_page = SettingsPage(self)
+        self.stack.add_named(self.settings_page, "settings")
+        self.about_page = AboutPage(self)
+        self.stack.add_named(self.about_page, "about")
+
+        self.toast_revealer = Gtk.Revealer()
+        self.toast_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.toast_revealer.set_transition_duration(150)
+        self.toast_revealer.set_halign(Gtk.Align.CENTER)
+        self.toast_revealer.set_valign(Gtk.Align.END)
+        self.toast_revealer.set_margin_bottom(24)
+        self.toast_label = Gtk.Label(label="")
+        self.toast_label.get_style_context().add_class("toast")
+        self.toast_revealer.add(self.toast_label)
+        self.toast_revealer.set_reveal_child(False)
+        self.overlay.add_overlay(self.toast_revealer)
+
+        self._setup_tray()
+        self.navigate("speed")
+
+        self._sync_initial_state()
+        self._refresh_stats()
+        GLib.timeout_add(2000, self._refresh_stats)
+        GLib.timeout_add(2500, self._process_timer)
+        GLib.timeout_add(1200, self._poll_shm_state)
+        GLib.idle_add(self.refresh_processes)
+
+        if not hidden:
+            self.window.show_all()
+            self.process_page.view_stack.set_visible_child_name("empty")
+
+    # ── Icons / theme ─────────────────────────────────────────
+    def make_icon(self, name, size, role):
+        icon = IconView(name, size, self.palette[role])
+        self._themed_icons.append((icon, name, size, role))
+        return icon
+
+    def _on_theme_toggled(self, dark):
+        self.dark = bool(dark)
+        self.palette = DARK if self.dark else LIGHT
+        self.settings["theme"] = "dark" if self.dark else "light"
+        save_settings(self.settings)
+        self.css_provider.load_from_data(build_css(self.palette).encode("utf-8"))
+        try:
+            Gtk.Settings.get_default().set_property(
+                "gtk-application-prefer-dark-theme", self.dark)
+        except Exception:
+            pass
+        for icon, name, size, role in self._themed_icons:
+            icon.update(color=self.palette[role])
+        for btn in self.nav_buttons.values():
+            btn.set_palette(self.palette)
+        self.theme_icon.update(color=self.palette["muted"],
+                               name="moon" if self.dark else "sun")
+        self.titlebar.set_palette(self.palette)
+        self.speed_panel.set_palette(self.palette)
+        self.process_page.set_palette(self.palette)
+        return True
+
+    # ── Window helpers ────────────────────────────────────────
+    def _on_window_button_press(self, _widget, event):
+        if event.type != Gdk.EventType.BUTTON_PRESS or event.button != 1:
+            return False
+        if self.window.is_maximized():
+            return False
+        x, y = event.x, event.y
+        w = self.window.get_allocated_width()
+        h = self.window.get_allocated_height()
+        margin = 5
+        edge = None
+        if y < margin:
+            edge = Gdk.WindowEdge.NORTH_WEST if x < margin else (
+                Gdk.WindowEdge.NORTH_EAST if x > w - margin else Gdk.WindowEdge.NORTH)
+        elif y > h - margin:
+            edge = Gdk.WindowEdge.SOUTH_WEST if x < margin else (
+                Gdk.WindowEdge.SOUTH_EAST if x > w - margin else Gdk.WindowEdge.SOUTH)
+        elif x < margin:
+            edge = Gdk.WindowEdge.WEST
+        elif x > w - margin:
+            edge = Gdk.WindowEdge.EAST
+        if edge is not None:
+            self.window.begin_resize_drag(edge, event.button,
+                                          int(event.x_root), int(event.y_root),
+                                          event.time)
+            return True
+        return False
+
+    def minimize_window(self):
+        self.window.iconify()
+
+    def toggle_maximize(self):
+        if self.window.is_maximized():
+            self.window.unmaximize()
+        else:
+            self.window.maximize()
+
+    def close_window(self):
+        self.window.close()
+
+    def open_uri(self, uri):
+        try:
+            Gtk.show_uri_on_window(self.window, uri, Gdk.CURRENT_TIME)
+        except Exception:
+            pass
+
+    def copy_text(self, text):
+        try:
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            clipboard.set_text(text, -1)
+            clipboard.store()
+        except Exception:
+            pass
+
+    def navigate(self, key):
+        self.stack.set_visible_child_name(key)
+        for name, btn in self.nav_buttons.items():
+            btn.set_selected(name == key)
+
+    # ── Tray & close handling ─────────────────────────────────
+    def _setup_tray(self):
+        self.tray = None
+        try:
+            logo = make_app_logo_pixbuf(48)
+            if logo is not None:
+                self.tray = Gtk.StatusIcon.new_from_pixbuf(logo)
+            else:
+                self.tray = Gtk.StatusIcon.new_from_icon_name("applications-games-symbolic")
+            self.tray.set_tooltip_text(APP_NAME)
+            self.tray.connect("activate", self._on_tray_activate)
+            self.tray.connect("popup-menu", self._on_tray_popup)
+            self.tray.set_visible(True)
+        except Exception:
+            self.tray = None
+
+    def _on_tray_activate(self, _tray):
+        if self.window.get_visible():
+            self.window.hide()
+        else:
+            self.window.show_all()
+            self.window.present()
+
+    def _on_tray_popup(self, _tray, button, timestamp):
         menu = Gtk.Menu()
-        show_item = Gtk.MenuItem(label="显示")
-        show_item.connect("activate", lambda w: (self.show(), self.present()))
+        show_item = Gtk.MenuItem(label="显示窗口")
+        show_item.connect("activate", lambda *_: (
+            self.window.show_all(), self.window.present()))
         menu.append(show_item)
-        hide_item = Gtk.MenuItem(label="隐藏")
-        hide_item.connect("activate", lambda w: self.hide())
+        hide_item = Gtk.MenuItem(label="隐藏窗口")
+        hide_item.connect("activate", lambda *_: self.window.hide())
         menu.append(hide_item)
         menu.append(Gtk.SeparatorMenuItem())
         quit_item = Gtk.MenuItem(label="退出")
-        quit_item.connect("activate", lambda w: (self.hide(), Gtk.main_quit()))
+        quit_item.connect("activate", lambda *_: self.quit())
         menu.append(quit_item)
         menu.show_all()
-        menu.popup(None, None, None, None, button, time)
+        menu.popup_at_pointer(None)
 
-    def on_delete_event(self, widget, event):
-        """Minimize to tray instead of closing."""
-        self.hide()
-        return True  # Don't destroy
+    def quit(self):
+        self._quitting = True
+        Gtk.main_quit()
 
-    # ── Slider logic ──────────────────────────────────────────
-    def slider_to_factor(self, value):
-        """Convert slider position to speed multiplier."""
-        if value <= 0:
-            return max(0.01, 1.0 + value / 50.0)  # 0→1x, -50→0.01x
-        elif value <= 40:
-            return 1.0 + value / 100.0 * 0.5       # 0→1x, 40→1.2x
-        elif value <= 100:
-            return 1.2 + (value - 40) / 60.0 * 0.8  # 40→1.2x, 100→2x
-        elif value <= 200:
-            return 2.0 + (value - 100) / 100.0 * 3.0  # 100→2x, 200→5x
-        elif value <= 300:
-            return 5.0 + (value - 200) / 100.0 * 5.0  # 200→5x, 300→10x
+    def _on_delete_event(self, _widget, _event):
+        if self._quitting:
+            return False
+        tray_available = (self.tray is not None and
+                          self.tray.is_embedded())
+        if self.settings.get("hide_to_tray", True) and tray_available:
+            self.window.hide()
+            return True
+        self._quitting = True
+        Gtk.main_quit()
+        return True
+
+    # ── Speed state ───────────────────────────────────────────
+    def _sync_initial_state(self):
+        state = read_speed_state()
+        if state is not None and math.isfinite(state.multiplier) and \
+                MIN_MULTIPLIER <= state.multiplier <= MAX_MULTIPLIER:
+            mult = state.multiplier
+            enabled = bool(state.enabled) and abs(mult - 1.0) > 1e-12
         else:
-            return 10.0 + (value - 300) / 100.0 * 40.0  # 300→10x, 400→50x
+            mult, enabled = 1.0, False
+        self.speed_enabled = enabled
+        self.speed_panel.display_speed(mult, enabled, set_scale=True)
 
-    def factor_to_slider(self, factor):
-        """Convert speed multiplier to slider position."""
-        if factor <= 1.0:
-            return int((factor - 1.0) * 50.0)  # 0.01x→-50, 1x→0
-        elif factor <= 1.2:
-            return int((factor - 1.0) / 0.5 * 40.0)  # 1x→0, 1.2x→40
-        elif factor <= 2.0:
-            return int(40 + (factor - 1.2) / 0.8 * 60.0)  # 1.2x→40, 2x→100
-        elif factor <= 5.0:
-            return int(100 + (factor - 2.0) / 3.0 * 100.0)  # 2x→100, 5x→200
-        elif factor <= 10.0:
-            return int(200 + (factor - 5.0) / 5.0 * 100.0)  # 5x→200, 10x→300
-        else:
-            return int(300 + (factor - 10.0) / 40.0 * 100.0)  # 10x→300, 50x→400
+    def _state_signature(self, state):
+        if state is None:
+            return (1.0, False)
+        mult = state.multiplier
+        if not math.isfinite(mult) or mult <= 0:
+            mult = 1.0
+        mult = min(max(mult, MIN_MULTIPLIER), MAX_MULTIPLIER)
+        enabled = bool(state.enabled) and abs(mult - 1.0) > 1e-12
+        return (round(mult, 6), enabled)
 
-    def _on_slider_changed(self, slider):
-        factor = self.slider_to_factor(slider.get_value())
-        self.spinbox.set_value(factor)
-        self.speed_label.set_text(f"✖️{factor:.2f}倍")
-        # Apply immediately only if dragging ends; value-changed fires during drag too
+    def _poll_shm_state(self):
+        state = read_speed_state()
+        mult, enabled = self._state_signature(state)
+        cur_mult = round(self.speed_panel.speed, 6)
+        if mult != cur_mult or enabled != self.speed_enabled:
+            self.speed_enabled = enabled
+            self.speed_panel.display_speed(mult, enabled, set_scale=True)
+            self.process_page.update_active_flags()
+        return True
 
-    def _on_slider_released(self, slider, event):
-        factor = self.slider_to_factor(slider.get_value())
-        self._apply_speed(factor)
-
-    def _on_spinbox_changed(self, spin):
-        factor = spin.get_value()
-        slider_val = self.factor_to_slider(factor)
-        self.slider.set_value(slider_val)
-        self.speed_label.set_text(f"✖️{factor:.2f}倍")
-
-    def _on_spinbox_activate(self, spin):
-        self._apply_speed(spin.get_value())
-
-    def _on_apply_clicked(self, btn):
-        self._apply_speed(self.spinbox.get_value())
-
-    def _apply_speed(self, factor):
-        if factor == 1.0:
-            disable_speed()
-            self.statusbar.push(0, "速度已重置为 1.00x")
-        else:
-            set_speed(factor)
-            self.statusbar.push(0, f"速度已设置为 {factor:.2f}x")
-
-    def _on_reset(self, btn):
-        """Reset speed to 1.0x."""
-        disable_speed()
-        self.slider.set_value(0)
-        self.spinbox.set_value(1.0)
-        self.speed_label.set_text("✖️1.00倍")
-        self.statusbar.push(0, "速度已重置为 1.00x")
-
-    # ── Process list ──────────────────────────────────────────
-    def _refresh_process_list(self, *args):
-        """Refresh process list from /proc."""
-        filter_text = self.filter_entry.get_text().lower() if hasattr(self, 'filter_entry') else ""
-
-        self.proc_store.clear()
-        for pid, name in get_processes():
-            if not filter_text or filter_text in name.lower():
-                self.proc_store.append([pid, name])
-
-    def _on_filter_changed(self, entry):
-        self._refresh_process_list()
-
-    def _on_process_activated(self, view, path, column):
-        """Double-click a process to launch it with speed mod."""
-        model = view.get_model()
-        pid = model[path][0]
-        name = model[path][1]
-        # Apply current speed first
-        current_factor = self.spinbox.get_value()
-        if current_factor != 1.0:
-            set_speed(current_factor)
-
-        # Notify user — they need to start the game with LD_PRELOAD
-        dialog = Gtk.MessageDialog(
-            parent=self,
-            flags=Gtk.DialogFlags.MODAL,
-            type=Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            message_format=f"要对 {name} (PID: {pid}) 应用变速吗？"
-        )
-        dialog.format_secondary_text(
-            "OpenSpeedy 通过 LD_PRELOAD 机制工作。\n"
-            "请在启动游戏时设置环境变量：\n\n"
-            "  LD_PRELOAD=./build/libopenspeedy.so ./your_game\n\n"
-            "或在终端运行:\n"
-            "  speedctl run ./your_game"
-        )
-        dialog.run()
-        dialog.destroy()
-
-    # ── Auto-start ────────────────────────────────────────────
-    def _check_autostart(self):
-        """Check if autostart .desktop file exists."""
-        autostart_path = os.path.expanduser(
-            "~/.config/autostart/openspeedy.desktop")
-        return os.path.exists(autostart_path)
-
-    def _on_autostart_toggle(self, cb):
-        """Enable/disable autostart via .desktop file."""
-        autostart_dir = os.path.expanduser("~/.config/autostart")
-        autostart_path = os.path.join(autostart_dir, "openspeedy.desktop")
-
-        if cb.get_active():
-            os.makedirs(autostart_dir, exist_ok=True)
-            desktop_entry = f"""[Desktop Entry]
-Type=Application
-Name=OpenSpeedy
-Comment=Game Speed Modifier
-Exec={sys.argv[0]}
-Icon=applications-games
-Terminal=false
-Categories=Game;Utility;
-X-GNOME-Autostart-enabled=true
-"""
-            with open(autostart_path, "w") as f:
-                f.write(desktop_entry)
-            self.statusbar.push(0, "已启用开机自启")
-        else:
-            try:
-                os.remove(autostart_path)
-                self.statusbar.push(0, "已禁用开机自启")
-            except FileNotFoundError:
-                pass
-
-    # ── About dialog ──────────────────────────────────────────
-    def _on_about(self, btn):
-        dialog = Gtk.AboutDialog()
-        dialog.set_program_name("OpenSpeedy Linux")
-        dialog.set_version("0.5.0")
-        dialog.set_comments("开源免费的游戏变速工具 — Linux 版")
-        dialog.set_license_type(Gtk.License.GPL_3_0)
-        dialog.set_website("https://github.com/Sunrise-Valley/openSpeedyWithLinux")
-        dialog.set_authors(["Sunrise-Valley", "game1024 (原版 Windows)"])
-        dialog.run()
-        dialog.destroy()
-
-    # ── Periodic refresh ──────────────────────────────────────
-    def _start_refresh_timer(self):
-        """Start timer to refresh system info every 2 seconds."""
-        GLib.timeout_add(2000, self._refresh_sysinfo)
-
-    def _refresh_sysinfo(self):
-        """Update system info display."""
+    def apply_speed(self, speed, from_slider=False):
         try:
-            info = get_system_info()
+            speed = float(speed)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(speed):
+            return False
+        speed = min(max(speed, MIN_MULTIPLIER), MAX_MULTIPLIER)
+        ok = set_speed(speed)
+        if not ok:
+            self.toast("无法写入共享内存")
+            return False
+        self.speed_enabled = abs(speed - 1.0) > 1e-12
+        self.speed_panel.display_speed(speed, self.speed_enabled,
+                                       set_scale=not from_slider)
+        self.process_page.update_active_flags()
+        return True
 
-            # OS
-            if info["os"]:
-                self.os_value.set_text(info["os"])
+    # ── Settings callbacks ────────────────────────────────────
+    def set_autostart(self, active):
+        old = self.settings.get("autostart", False)
+        self.settings["autostart"] = bool(active)
+        ok, err = write_autostart(self.settings)
+        if not ok:
+            self.settings["autostart"] = old
+            self.toast(f"无法更新自启动配置: {err}")
+            return False
+        save_settings(self.settings)
+        self.toast("已启用开机自启动" if active else "已禁用开机自启动")
+        return True
 
-            # CPU usage
-            if info.get("_cpu_idle"):
-                idle = info["_cpu_idle"]
-                total = info["_cpu_total"]
-                if self._prev_cpu:
-                    prev_idle, prev_total = self._prev_cpu
-                    idle_diff = idle - prev_idle
-                    total_diff = total - prev_total
-                    if total_diff > 0:
-                        usage = (1.0 - idle_diff / total_diff) * 100
-                        self.cpu_value.set_text(f"{usage:5.1f}%")
-                self._prev_cpu = (idle, total)
+    def set_silent_autostart(self, active):
+        old = self.settings.get("silent_autostart", False)
+        self.settings["silent_autostart"] = bool(active)
+        if self.settings.get("autostart"):
+            ok, err = write_autostart(self.settings)
+            if not ok:
+                self.settings["silent_autostart"] = old
+                self.toast(f"无法更新自启动配置: {err}")
+                return False
+        save_settings(self.settings)
+        return True
 
-            # Memory
-            if info["mem_total"] > 0:
-                self.mem_value.set_text(
-                    f"({info['mem_used']:.1f}G / {info['mem_total']:.1f}G) "
-                    f"{info['mem_used']/info['mem_total']*100:.1f}%"
-                )
-
-            # Check LD_PRELOAD status
-            state = read_speed_state()
-            if state and state.enabled:
-                self.ld_value.set_text(f"激活 ({state.multiplier:.2f}x)")
-                self.ld_value.get_style_context().remove_class("status-ok")
-                self.ld_value.get_style_context().add_class("status-err")
-            else:
-                self.ld_value.set_text("正常")
-                self.ld_value.get_style_context().remove_class("status-err")
-                self.ld_value.get_style_context().add_class("status-ok")
+    # ── Stats / processes background refresh ──────────────────
+    def _refresh_stats(self):
+        try:
+            stats = self.sampler.sample()
+            self.titlebar.cpu_stat.set_value(stats["cpu"])
+            self.titlebar.ram_stat.set_value(stats["ram"])
+            self.titlebar.cpu_stat.set_tooltip_text(
+                f"CPU 使用率 {stats['cpu']:.1f}%")
+            self.titlebar.ram_stat.set_tooltip_text(
+                f"内存 {stats['mem_used_mb'] / 1024:.1f} GB / "
+                f"{stats['mem_total_mb'] / 1024:.1f} GB")
         except Exception:
             pass
-        return True  # Keep timer running
+        return True
+
+    def _process_timer(self):
+        self.refresh_processes()
+        return True
+
+    def refresh_processes(self):
+        if self._scanning:
+            self._scan_pending = True
+            return False
+        self._scanning = True
+        show_system = bool(self.settings.get("show_system", True))
+
+        def worker():
+            try:
+                data = self.scanner.scan(show_system)
+            except Exception:
+                data = []
+            GLib.idle_add(self._on_scan_done, data)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _on_scan_done(self, data):
+        self._scanning = False
+        self.process_page.set_processes(data)
+        if self._scan_pending:
+            self._scan_pending = False
+            self.refresh_processes()
+        return False
+
+    # ── Dialogs / toast ───────────────────────────────────────
+    def build_launch_command(self, proc):
+        args = proc.get("cmdline") or []
+        if not args:
+            exe = proc.get("exe")
+            if not exe:
+                return None
+            args = [exe]
+        speedctl = find_speedctl()
+        if speedctl:
+            return " ".join([shlex.quote(speedctl), "run"] +
+                            [shlex.quote(a) for a in args])
+        lib = find_library()
+        if lib:
+            return f"LD_PRELOAD={shlex.quote(lib)} " + \
+                " ".join(shlex.quote(a) for a in args)
+        return None
+
+    def show_launch_dialog(self, proc):
+        cmd = self.build_launch_command(proc)
+        dlg = Gtk.Dialog(title="提示", transient_for=self.window, modal=True)
+        dlg.set_default_size(520, -1)
+        dlg.add_button("关闭", Gtk.ResponseType.CLOSE)
+        if cmd:
+            dlg.add_button("复制命令", Gtk.ResponseType.APPLY)
+        content = dlg.get_content_area()
+        content.set_spacing(10)
+        content.set_border_width(18)
+
+        heading = Gtk.Label()
+        heading.set_markup("<b>无法直接加速正在运行的进程</b>")
+        heading.set_xalign(0)
+        heading.get_style_context().add_class("info-heading")
+        content.pack_start(heading, False, False, 0)
+
+        body = Gtk.Label()
+        body.set_markup(
+            f"<b>{GLib.markup_escape_text(proc.get('name', ''))}</b> "
+            f"(PID {proc.get('pid', '?')}) 未通过 LD_PRELOAD 启动。\n"
+            "Linux 版通过 LD_PRELOAD 在启动时预加载 libopenspeedy.so，"
+            "无法附加到已在运行的进程。\n\n请使用以下命令重新启动该程序：")
+        body.set_xalign(0)
+        body.set_line_wrap(True)
+        body.set_max_width_chars(58)
+        body.get_style_context().add_class("info-body")
+        content.pack_start(body, False, False, 0)
+
+        if cmd:
+            code_wrap = Gtk.Box()
+            code_wrap.get_style_context().add_class("code-label")
+            code_label = Gtk.Label(label=cmd)
+            code_label.set_selectable(True)
+            code_label.set_xalign(0)
+            code_label.set_line_wrap(True)
+            code_label.set_line_wrap_mode(2)
+            code_label.set_max_width_chars(56)
+            code_wrap.pack_start(code_label, True, True, 0)
+            content.pack_start(code_wrap, False, False, 0)
+
+        content.show_all()
+        response = dlg.run()
+        if response == Gtk.ResponseType.APPLY and cmd:
+            self.copy_text(cmd)
+            self.toast("已复制启动命令")
+        dlg.destroy()
+
+    def toast(self, message, timeout_ms=2200):
+        self.toast_label.set_text(message)
+        self.toast_revealer.set_reveal_child(True)
+        if self._toast_timer is not None:
+            GLib.source_remove(self._toast_timer)
+        self._toast_timer = GLib.timeout_add(timeout_ms, self._hide_toast)
+
+    def _hide_toast(self):
+        self._toast_timer = None
+        self.toast_revealer.set_reveal_child(False)
+        return False
+
+    # ── Card helper for settings/about ────────────────────────
+    def make_card(self, icon_name, title):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.get_style_context().add_class("card")
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_margin_start(14)
+        header.set_margin_end(14)
+        header.set_margin_top(12)
+        header.set_margin_bottom(8)
+        icon = self.make_icon(icon_name, 15, "primary")
+        header.pack_start(icon, False, False, 0)
+        label = Gtk.Label(label=title)
+        label.get_style_context().add_class("card-title")
+        header.pack_start(label, False, False, 0)
+        card.pack_start(header, False, False, 0)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.pack_start(body, True, True, 0)
+        return card, body
+
+    def run(self):
+        Gtk.main()
 
 
-# ── Entry point ───────────────────────────────────────────────────
 def main():
-    window = OpenSpeedyWindow()
-    window.show_all()
-    Gtk.main()
+    hidden = any(arg in ("--hidden", "--tray", "--minimized")
+                 for arg in sys.argv[1:])
+    app = OpenSpeedyApp(hidden=hidden)
+    app.run()
 
 
 if __name__ == "__main__":
