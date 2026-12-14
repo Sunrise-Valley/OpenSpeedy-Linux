@@ -31,7 +31,7 @@ YYYY-MM-DD HH:MM:SS [LEVEL] message
 
 ```
 2026-12-15 00:50:09 [INFO] ================================================================
-2026-12-15 00:50:09 [INFO] OpenSpeedy Linux 0.6.1 starting (pid=43628, hidden=True)
+2026-12-15 00:50:09 [INFO] OpenSpeedy Linux 0.6.2 starting (pid=43628, hidden=True)
 2026-12-15 00:50:09 [INFO] app_id=io.github.sunrisevalley.OpenSpeedyLinux os=Debian GNU/Linux ... python=3.14.7 gtk=3.24.52
 2026-12-15 00:50:09 [INFO] config_dir=~/.config/openspeedy-linux log_file=~/.local/state/openspeedy-linux/openspeedy-gui.log
 2026-12-15 00:50:09 [INFO] library=/tmp/.mount_.../usr/lib/libopenspeedy.so speedctl=/tmp/.mount_.../usr/bin/speedctl
@@ -48,6 +48,7 @@ YYYY-MM-DD HH:MM:SS [LEVEL] message
 | 倍率切换 | `speed changed: <倍率>x (active/inactive) source=<来源>`<br>来源：`slider` / `entry` / `reset-button` / `process-toggle` / `api` |
 | 滑块拖动 | 300 ms 防抖，仅在停止拖动后记录最终倍率，避免日志刷屏 |
 | 进程开关 | 预加载进程启用/暂停、倍率保留值；未预加载进程弹出启动提示、复制启动命令 |
+| 重启并加速 | 记录准备失败原因、用户确认/取消、旧进程终止与新进程 PID（`restart & accelerate: old_pid=... new_pid=...`）以及失败信息 |
 | 外部状态 | 检测到 `speedctl` 等外部程序修改共享内存倍率时记录 `external speed state changed` |
 | 设置变更 | 主题切换、开机自启动、静默启动、关闭隐藏到托盘、显示系统进程 |
 | 窗口/托盘 | 隐藏到托盘、退出；系统托盘不可用时记录 warning |
@@ -74,7 +75,7 @@ YYYY-MM-DD HH:MM:SS [LEVEL] message
 tail -f ~/.local/state/openspeedy-linux/openspeedy-gui.log
 
 # 指定状态目录（沙盒测试 / 便携环境）
-XDG_STATE_HOME=/tmp/state ./build/OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+XDG_STATE_HOME=/tmp/state ./build/OpenSpeedy-Linux-0.6.2-x86_64.AppImage
 
 # 查看目录内容与轮转文件
 ls -lh ~/.local/state/openspeedy-linux/

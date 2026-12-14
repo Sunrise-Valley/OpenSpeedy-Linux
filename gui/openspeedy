@@ -17,7 +17,7 @@ for vfile in "$HERE/VERSION" "$HERE/../share/openspeedy-linux/VERSION"; do
     fi
 done
 if [ -z "$VERSION" ]; then
-    VERSION="0.6.1"
+    VERSION="0.6.2"
 fi
 
 # Locate speedctl (same directory, sibling bin, build dir, or PATH)

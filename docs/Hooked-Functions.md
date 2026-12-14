@@ -153,4 +153,4 @@ int epoll_pwait2(int epfd, struct epoll_event *events, int maxevents,
 2. **直接 syscall 的游戏**: 如果游戏绕过 libc 直接调用 `clock_gettime` syscall，无法拦截
 3. **自定义计时器**: 部分游戏引擎使用自己的高精度计时器（如读取 TSC 寄存器）
 4. **反作弊系统**: EAC、BattlEye 等会检测 LD_PRELOAD
-5. **LD_PRELOAD 只影响新启动的进程**: 无法附加到已在运行的游戏进程
+5. **LD_PRELOAD 只影响新启动的进程**: 无法附加到已在运行的游戏进程；GUI 对当前用户的普通进程提供「重启并加速」作为替代（保存命令行/工作目录/环境变量后重新启动）

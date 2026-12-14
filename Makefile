@@ -1,4 +1,4 @@
-VERSION := $(strip $(shell cat VERSION 2>/dev/null || echo 0.6.1))
+VERSION := $(strip $(shell cat VERSION 2>/dev/null || echo 0.6.2))
 APP_ID := io.github.sunrisevalley.OpenSpeedyLinux
 
 CC ?= gcc

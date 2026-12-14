@@ -60,7 +60,7 @@ sudo make install
 # 或安装到用户目录（无需 root）
 INSTALL_DIR=$HOME/.local make install
 
-# 打包发布文件（生成 /tmp/openspeedy-release/openspeedy-linux-v0.6.1.tar.gz）
+# 打包发布文件（生成 /tmp/openspeedy-release/openspeedy-linux-v0.6.2.tar.gz）
 make release
 
 # 构建便携版单文件可执行程序（AppImage）
@@ -78,26 +78,26 @@ GUI 额外依赖: `python3`, `python3-gi`, GTK 3，建议安装 `librsvg2-common
 
 ## 便携版（AppImage）
 
-发布页提供单文件可执行程序 `OpenSpeedy-Linux-0.6.1-x86_64.AppImage`，无需安装：
+发布页提供单文件可执行程序 `OpenSpeedy-Linux-0.6.2-x86_64.AppImage`，无需安装：
 
 ```bash
-chmod +x OpenSpeedy-Linux-0.6.1-x86_64.AppImage
-./OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+chmod +x OpenSpeedy-Linux-0.6.2-x86_64.AppImage
+./OpenSpeedy-Linux-0.6.2-x86_64.AppImage
 ```
 
 也可以从源码构建：
 
 ```bash
-make appimage        # 输出 build/OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+make appimage        # 输出 build/OpenSpeedy-Linux-0.6.2-x86_64.AppImage
 ```
 
 - 内置 `libopenspeedy.so`、`speedctl`、`openspeedy` 启动器、GUI 脚本、图标、桌面入口和版本信息
 - 运行依赖宿主系统提供 `python3` + `python3-gi` + GTK 3 + GdkPixbuf（建议安装 `librsvg2-common`）
 - 如果系统没有 FUSE / `libfuse2`，可用提取模式运行：
   ```bash
-  APPIMAGE_EXTRACT_AND_RUN=1 ./OpenSpeedy-Linux-0.6.1-x86_64.AppImage
+  APPIMAGE_EXTRACT_AND_RUN=1 ./OpenSpeedy-Linux-0.6.2-x86_64.AppImage
   # 或
-  ./OpenSpeedy-Linux-0.6.1-x86_64.AppImage --appimage-extract-and-run
+  ./OpenSpeedy-Linux-0.6.2-x86_64.AppImage --appimage-extract-and-run
   ```
 
 ## 日志
@@ -129,7 +129,7 @@ openspeedy-gui
 - 🎨 自定义标题栏：系统版本、CPU / RAM 环形监控、Bridge 状态徽章、窗口控制
 - 🧭 左侧导航：变速 / 设置 / 关于，底部浅色 / 深色主题切换
 - 🎚️ 速度倍率卡片：对数滑块（0.001x ~ 1000x）、点击数值直接输入、`原速` 复位
-- 📋 进程列表：PID、进程名称与命令行、架构徽章、内存占用、加速开关与实时搜索
+- 📋 进程列表：PID、进程名称与命令行、架构徽章、内存占用、加速开关与实时搜索（未预加载进程支持「重启并加速」）
 - ⚙️ 设置页：开机自启、静默启动、关闭隐藏到托盘、显示系统进程
 - 📝 诊断日志：自动轮转日志文件 + 内置日志查看器（详见 [docs/Logging.md](docs/Logging.md)）
 - 📌 系统托盘 + 开机自启
@@ -165,6 +165,10 @@ make test
 > 注意：LD_PRELOAD 只对**新启动**的进程生效，无法附加到已经在运行的游戏。
 > 先设置倍率或直接使用 `speedctl run` / `openspeedy <倍率> <程序>` 启动。
 > 启动后仍可随时用 `speedctl set` 或 GUI 动态调整倍率。
+
+对于已经在运行、未通过 LD_PRELOAD 启动的**当前用户普通进程**，可以在进程列表开关弹出的窗口中点击
+**「重启并加速」**：程序会保存原进程的命令行、工作目录和环境变量，确认后结束旧进程，并以当前倍率重新启动它。
+该操作会丢失未保存的进度（需要二次确认），且出于安全考虑不支持系统进程、其他用户进程和 OpenSpeedy 自身。
 
 ### 倍率范围
 

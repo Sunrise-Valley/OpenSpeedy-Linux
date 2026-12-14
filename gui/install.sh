@@ -21,7 +21,7 @@ if [ -z "${VERSION:-}" ]; then
     if [ -f "$SRC_DIR/VERSION" ]; then
         VERSION="$(tr -d '[:space:]' < "$SRC_DIR/VERSION")"
     else
-        VERSION="0.6.1"
+        VERSION="0.6.2"
     fi
 fi
 

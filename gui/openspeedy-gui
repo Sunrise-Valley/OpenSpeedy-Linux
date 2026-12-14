@@ -15,9 +15,12 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import struct
+import subprocess
 import sys
 import threading
+import time
 import warnings
 from string import Template
 
@@ -42,7 +45,7 @@ SLIDER_MIN = -3.0
 SLIDER_MAX = 3.0
 APP_NAME = "OpenSpeedy Linux"
 APP_ID = "io.github.sunrisevalley.OpenSpeedyLinux"
-DEFAULT_APP_VERSION = "0.6.1"
+DEFAULT_APP_VERSION = "0.6.2"
 
 
 def _read_version():
@@ -227,6 +230,7 @@ DARK = {
     "pill_off": "#4B5563", "nav_selected_bg": "#1B2029",
 }
 
+RESPONSE_RESTART = 1
 COL_PID = 84
 COL_ARCH = 86
 COL_MEM = 110
@@ -853,6 +857,189 @@ class ProcessScanner:
             item["search"] = f"{pid} {info['name']} {info['subtitle']}".lower()
             results.append(item)
         return results
+
+
+# ── Restart & accelerate helpers ──────────────────────────────────
+
+class RestartError(Exception):
+    pass
+
+
+def restart_allowed(proc):
+    """Only allow restarting normal, same-user, non-system processes."""
+    if not isinstance(proc, dict):
+        return False
+    try:
+        pid = int(proc.get("pid", 0))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1 or pid == os.getpid():
+        return False
+    uid = proc.get("uid")
+    if uid is None or uid != os.getuid():
+        return False
+    if not proc.get("cmdline") and not proc.get("exe"):
+        return False
+    return True
+
+
+def process_running(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            data = f.read()
+        after = data.rsplit(")", 1)
+        if len(after) == 2:
+            fields = after[1].strip().split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def prepare_restart_spec(proc):
+    """Capture argv/cwd/env of a running process and prepare a relaunch spec."""
+    pid = int(proc.get("pid", 0))
+    if not process_running(pid):
+        raise RestartError("进程已退出")
+    if not restart_allowed(proc):
+        raise RestartError("该进程不支持一键重启")
+
+    lib_path = find_library()
+    if not lib_path:
+        raise RestartError("找不到 libopenspeedy.so")
+
+    exe = proc.get("exe") or ""
+    if exe.endswith(" (deleted)"):
+        raise RestartError("可执行文件已被删除")
+    args = list(proc.get("cmdline") or [])
+    if not args:
+        if exe:
+            args = [exe]
+        else:
+            raise RestartError("无法获取启动命令")
+    if not all(isinstance(a, str) and a for a in args):
+        raise RestartError("启动命令无效")
+
+    cwd = None
+    try:
+        cwd = os.readlink(f"/proc/{pid}/cwd")
+        if not os.path.isdir(cwd):
+            cwd = None
+    except OSError:
+        cwd = None
+
+    env = {}
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            if b"=" not in entry:
+                continue
+            key, value = entry.split(b"=", 1)
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    except OSError:
+        env = {}
+    if not env:
+        env = dict(os.environ)
+    if cwd:
+        env["PWD"] = cwd
+
+    old_preload = env.get("LD_PRELOAD", "").strip()
+    if lib_path not in old_preload.split():
+        env["LD_PRELOAD"] = (lib_path + " " + old_preload).strip()
+
+    env_path = env.get("PATH", os.environ.get("PATH", ""))
+    candidates = []
+    if exe:
+        candidates.append(exe)
+    arg0 = args[0]
+    if os.path.isabs(arg0):
+        candidates.append(arg0)
+    else:
+        if cwd:
+            candidates.append(os.path.join(cwd, arg0))
+        found = shutil.which(arg0, path=env_path)
+        if found:
+            candidates.append(found)
+    exe_path = None
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            exe_path = cand
+            break
+    if not exe_path:
+        raise RestartError("找不到可执行文件")
+
+    return {
+        "pid": pid,
+        "name": proc.get("name") or os.path.basename(exe_path),
+        "argv": args,
+        "exe": exe_path,
+        "cwd": cwd,
+        "env": env,
+        "library": lib_path,
+    }
+
+
+def terminate_process(pid, timeout=3.0):
+    if not process_running(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError as e:
+        raise RestartError(f"没有权限结束进程: {e}")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not process_running(pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    except PermissionError as e:
+        raise RestartError(f"没有权限强制结束进程: {e}")
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not process_running(pid):
+            return
+        time.sleep(0.05)
+    raise RestartError("进程未能退出")
+
+
+def execute_restart(spec):
+    pid = spec["pid"]
+    name = spec.get("name", "")
+    if not process_running(pid):
+        raise RestartError("进程已退出")
+    terminate_process(pid)
+    try:
+        child = subprocess.Popen(
+            spec["argv"],
+            executable=spec["exe"],
+            cwd=spec["cwd"],
+            env=spec["env"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as e:
+        raise RestartError(f"启动失败: {e}")
+    log_info("restart & accelerate: old_pid=%s new_pid=%s name=%s exe=%s",
+             pid, child.pid, name, spec["exe"])
+    return {"ok": True, "new_pid": child.pid, "old_pid": pid, "name": name}
 
 
 # ── Small custom widgets ──────────────────────────────────────────
@@ -2557,13 +2744,19 @@ class OpenSpeedyApp:
 
     def show_launch_dialog(self, proc):
         cmd = self.build_launch_command(proc)
-        log_info("process not preloaded: name=%s pid=%s command_available=%s",
-                 proc.get("name"), proc.get("pid"), bool(cmd))
+        can_restart = restart_allowed(proc)
+        speed = self.speed_panel.speed
+        log_info("process not preloaded: name=%s pid=%s command_available=%s "
+                 "restart_available=%s",
+                 proc.get("name"), proc.get("pid"), bool(cmd), can_restart)
         dlg = Gtk.Dialog(title="提示", transient_for=self.window, modal=True)
-        dlg.set_default_size(520, -1)
+        dlg.set_default_size(540, -1)
         dlg.add_button("关闭", Gtk.ResponseType.CLOSE)
         if cmd:
             dlg.add_button("复制命令", Gtk.ResponseType.APPLY)
+        if can_restart:
+            restart_btn = dlg.add_button("重启并加速", RESPONSE_RESTART)
+            restart_btn.get_style_context().add_class("primary-btn")
         content = dlg.get_content_area()
         content.set_spacing(10)
         content.set_border_width(18)
@@ -2574,12 +2767,23 @@ class OpenSpeedyApp:
         heading.get_style_context().add_class("info-heading")
         content.pack_start(heading, False, False, 0)
 
+        extra = ""
+        if can_restart:
+            if abs(speed - 1.0) < 1e-9:
+                extra = ("\n\n当前倍率为 1.000×，请先将速度倍率调至非 1×，"
+                         "再使用「重启并加速」。")
+            else:
+                extra = (f"\n\n也可以点击「重启并加速」：结束当前进程后，"
+                         f"以当前 {speed:.3f}× 倍率重新启动它。")
+        else:
+            extra = "\n\n该系统/其他用户进程出于安全考虑不支持一键重启，请复制启动命令启动。"
         body = Gtk.Label()
         body.set_markup(
             f"<b>{GLib.markup_escape_text(proc.get('name', ''))}</b> "
             f"(PID {proc.get('pid', '?')}) 未通过 LD_PRELOAD 启动。\n"
             "Linux 版通过 LD_PRELOAD 在启动时预加载 libopenspeedy.so，"
-            "无法附加到已在运行的进程。\n\n请使用以下命令重新启动该程序：")
+            "无法附加到已在运行的进程。\n\n请使用以下命令重新启动该程序："
+            + GLib.markup_escape_text(extra))
         body.set_xalign(0)
         body.set_line_wrap(True)
         body.set_max_width_chars(58)
@@ -2600,11 +2804,94 @@ class OpenSpeedyApp:
 
         content.show_all()
         response = dlg.run()
+        dlg.destroy()
         if response == Gtk.ResponseType.APPLY and cmd:
             self.copy_text(cmd)
             log_info("copied launch command for pid=%s", proc.get("pid"))
             self.toast("已复制启动命令")
+        elif response == RESPONSE_RESTART:
+            self.request_restart_process(proc)
+
+    def confirm_restart_process(self, proc, spec):
+        display_args = " ".join(shlex.quote(a) for a in spec["argv"])
+        if len(display_args) > 160:
+            display_args = display_args[:157] + "..."
+        dlg = Gtk.MessageDialog(
+            transient_for=self.window, modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.NONE,
+            text="重启并加速？")
+        dlg.format_secondary_text(
+            f"将结束进程 {proc.get('name', '')} (PID {proc.get('pid', '?')})，"
+            f"然后以 {self.speed_panel.speed:.3f}× 倍率重新启动：\n"
+            f"{spec['exe']}\n{display_args}\n\n"
+            "未保存的进度可能丢失，继续吗？")
+        dlg.add_button("取消", Gtk.ResponseType.CANCEL)
+        ok_btn = dlg.add_button("结束并重启", Gtk.ResponseType.OK)
+        ok_btn.get_style_context().add_class("primary-btn")
+        response = dlg.run()
         dlg.destroy()
+        return response == Gtk.ResponseType.OK
+
+    def request_restart_process(self, proc):
+        if not restart_allowed(proc):
+            self.toast("该进程不支持一键重启")
+            return False
+        speed = self.speed_panel.speed
+        if abs(speed - 1.0) < 1e-9:
+            self.toast("请先将速度倍率调至非 1× 再重启加速")
+            log_info("restart ignored: multiplier is 1x (pid=%s name=%s)",
+                     proc.get("pid"), proc.get("name"))
+            return False
+        try:
+            spec = prepare_restart_spec(proc)
+        except RestartError as e:
+            log_warning("cannot prepare restart for pid=%s: %s",
+                        proc.get("pid"), e)
+            self.toast(f"无法重启: {e}")
+            return False
+        if not self.confirm_restart_process(proc, spec):
+            log_info("restart cancelled by user (pid=%s name=%s)",
+                     proc.get("pid"), proc.get("name"))
+            return False
+        if not self.apply_speed(speed, source="restart-accelerate"):
+            return False
+        log_info("restart requested: pid=%s name=%s mult=%.3f",
+                 proc.get("pid"), proc.get("name"), speed)
+        self.toast("正在重启并加速…", 3000)
+
+        def worker():
+            try:
+                result = execute_restart(spec)
+            except RestartError as e:
+                log_error("restart failed for pid=%s: %s",
+                          proc.get("pid"), e)
+                result = {"ok": False, "message": str(e)}
+            except Exception as e:
+                try:
+                    get_logger().exception(
+                        "unexpected error while restarting pid=%s",
+                        proc.get("pid"))
+                except Exception:
+                    pass
+                result = {"ok": False, "message": str(e)}
+            GLib.idle_add(self._on_restart_finished, proc, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _on_restart_finished(self, proc, result):
+        if result.get("ok"):
+            self.toast(
+                f"已重启并加速 · {proc.get('name', '')} "
+                f"(新 PID {result.get('new_pid')})", 3500)
+        else:
+            self.toast(f"重启失败: {result.get('message', '未知错误')}", 4000)
+            log_error("restart failed: name=%s pid=%s message=%s",
+                      proc.get("name"), proc.get("pid"),
+                      result.get("message"))
+        GLib.timeout_add(400, self.refresh_processes)
+        return False
 
     def toast(self, message, timeout_ms=2200):
         self.toast_label.set_text(message)
