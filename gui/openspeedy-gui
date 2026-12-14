@@ -1505,7 +1505,7 @@ class AboutPage(Gtk.Box):
         gh_btn.set_can_focus(False)
         gh_btn.get_style_context().add_class("outline-btn")
         gh_btn.connect("clicked", lambda *_: app.open_uri(
-            "https://github.com/Sunrise-Valley/openSpeedyWithLinux"))
+            "https://github.com/Sunrise-Valley/OpenSpeedy-Linux"))
         buttons.pack_start(gh_btn, False, False, 0)
         orig_btn = Gtk.Button(label="原版 OpenSpeedy")
         orig_btn.set_relief(Gtk.ReliefStyle.NONE)

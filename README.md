@@ -18,7 +18,7 @@ OpenSpeedy 的 Linux 移植版 —— 开源免费的游戏变速工具。
 | 配置目录 | `~/.config/openspeedy-linux/` |
 | 预加载库 | `libopenspeedy.so` |
 | 共享内存 | `/dev/shm/openspeedy_shm` |
-| 仓库地址 | https://github.com/Sunrise-Valley/openSpeedyWithLinux |
+| 仓库地址 | https://github.com/Sunrise-Valley/OpenSpeedy-Linux |
 
 ## 原理
 
@@ -41,8 +41,8 @@ OpenSpeedy 的 Linux 移植版 —— 开源免费的游戏变速工具。
 ## 安装
 
 ```bash
-git clone git@github.com:Sunrise-Valley/openSpeedyWithLinux.git
-cd openSpeedyWithLinux
+git clone git@github.com:Sunrise-Valley/OpenSpeedy-Linux.git
+cd OpenSpeedy-Linux
 make
 
 # 安装到系统（默认 /usr/local）
